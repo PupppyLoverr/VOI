@@ -1,0 +1,3 @@
+# third-party shallow clones; recreate with ./clone.sh
+repos/*
+!repos/INDEX.tsv

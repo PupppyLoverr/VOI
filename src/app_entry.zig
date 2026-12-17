@@ -4,6 +4,11 @@ pub const std_options_FilePermissions: ?type = if (builtin.os.tag == .windows) @
 
 pub const vouy_embedded = true;
 
+// The Glide computer-use engine exports its C ABI from here (src/glide/abi.zig).
+comptime {
+    _ = @import("glide/abi.zig");
+}
+
 export fn vouy_entry_env(argc: c_int, argv: [*][*:0]c_char, envp: [*:null]?[*:0]c_char) c_int {
     return engine_main.main(argc, argv, envp);
 }

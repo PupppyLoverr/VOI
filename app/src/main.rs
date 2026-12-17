@@ -10,6 +10,7 @@ mod app;
 mod companion;
 mod pip;
 mod computer;
+mod glide_native;
 mod copilot;
 mod crash;
 mod folios;

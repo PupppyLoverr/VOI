@@ -1,0 +1,60 @@
+# owner/repo<TAB>group<TAB>mode   (mode: full | sparse:<non-cone sparse-checkout patterns separated by spaces>)
+Rikinshah787/open-skydive	a	full
+wr-web/openskydive	a	sparse:/* !/training/results/ !/training/data/
+saadkamal/opensky	a	sparse:/* !/docs/demo/ !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+UllrAI/OpenSkydive	a	full
+Abhishek764/opensky	a	full
+Valen-Team/open-skydive	a	sparse:/* !/docs/media/ !/docs/moon-beat/ !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+zicojiao/opendive	a	full
+lymvista/DeskDive	a	full
+nafisfaysal/OpenSkydive	a	sparse:/* !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+icodehq/opensky	a	full
+crawfordxx/skywan	a	full
+Nexting-ai/open-skydive	a	sparse:/* !*.mp4 !*.mov !*.webm !*.gif !*.pptx !/docs/**/*.png !/docs/**/*.jpg
+BOT-HARI-01/opendive	a	full
+okyssta/opendive	a	full
+abuzar0013/spacedive	a	full
+EschatiaLabs/localdive	a	full
+Anil-matcha/open-skydive	a	full
+simular-ai/Agent-S	b	full
+andykr1k/OpenComputer	b	full
+iFurySt/open-computer-use	b	full
+bytebot-ai/bytebot	b	sparse:/* !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+trycua/cua	b	sparse:/* !/img/ !/blog/assets/ !/docs/public/ !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+browser-use/browser-use	b	full
+microsoft/UFO	b	sparse:/* !/assets/ !/documents/docs/*.png !/documents/docs/**/*.png !/tests/**/*.png !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+bytedance/UI-TARS-desktop	b	sparse:/* !*.mp4 !*.mov !*.webm !*.gif !*.pptx !*.png !*.jpg !*.jpeg
+OpenInterpreter/open-interpreter	b	sparse:/* !*.snap
+e2b-dev/open-computer-use	b	full
+microsoft/OmniParser	b	full
+mediar-ai/terminator	c	full
+enigo-rs/enigo	c	full
+AccessKit/accesskit	c	full
+odilia-app/atspi	c	full
+leexgone/uiautomation-rs	c	full
+vercel-labs/agent-desktop	c	sparse:/* !/assets/ !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+The-Best-Codes/computer-use-rs	c	full
+Jackpkn/apexuse	c	full
+munimtechnologies/munim-computer-use	c	full
+zavora-ai/computer-use-mcp	c	sparse:/* !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+CursorTouch/Windows-MCP	c	full
+CursorTouch/MacOS-MCP	c	full
+nut-tree/nut.js	c	full
+steipete/macos-automator-mcp	c	full
+mediar-ai/mcp-server-macos-use	c	full
+ghostwright/ghost-os	c	sparse:/* !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+tmc/axmcp	c	full
+hyprcat/mac-cua	c	sparse:/* !/assets/ !*.mp4 !*.mov !*.webm !*.gif !*.pptx
+nashaofu/xcap	c	full
+eiz/accessibility	c	full
+huseyinstif/oculos	c	full
+xa11y/xa11y	c	full
+agent-sh/computer-use-linux	c	full
+georgemandis/poltergeist	c	full
+openclaw/AXorcist	c	full
+watzon/semantouch	c	full
+shishtpal/zmouse	c	full
+walidboulanouar/freefall	a	full
+aspelund/earshot	d	full
+SaynaAI/sayna	d	full
+mrtozner/vox	d	full

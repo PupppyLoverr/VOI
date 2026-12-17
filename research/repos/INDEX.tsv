@@ -1,0 +1,60 @@
+dir	url	group	primary_languages(file_counts)	license	last_commit	size_on_disk	description
+Abhishek764__opensky	https://github.com/Abhishek764/opensky	a	py(39),ts(14),tsx(10)	MIT	2026-12-17	4.7M	Electron UI + Python agent/voice/input; sees screen, clicks, types, draws overlays; Win/macOS/Linux
+abuzar0013__spacedive	https://github.com/abuzar0013/spacedive	a	swift(22)	MIT	2026-12-16	3.0M	Native Swift macOS voice agent with computer use over Gemini Live API (BYO key)
+Anil-matcha__open-skydive	https://github.com/Anil-matcha/open-skydive	a	py(164),swift(128),rs(51)	MIT	2026-12-17	9.9M	Python/Swift/Rust voice-and-screen agent (macOS Apple silicon), any model
+BOT-HARI-01__opendive	https://github.com/BOT-HARI-01/opendive	a	ts(54),kt(41),js(7)	MIT	2026-12-17	20M	TypeScript+Electron (plus Kotlin) voice+screen agent for Linux/macOS/Windows; Gemini Live/OpenAI Realtime/local Whisper
+crawfordxx__skywan	https://github.com/crawfordxx/skywan	a	py(156),swift(89),rs(24)	MIT	2026-12-16	18M	Freefall fork for macOS (Python/Swift/Rust): voice+screen agent, any model, host-embedding settings socket
+EschatiaLabs__localdive	https://github.com/EschatiaLabs/localdive	a	py(169),js(2)	Apache-2.0	2026-12-17	6.6M	Python fully-local audio computer use: decision model + Deixis clicker + Moonshine STT + local TTS; Mac/Win/Linux
+icodehq__opensky	https://github.com/icodehq/opensky	a	go(82),ts(24),tsx(16)	Apache-2.0	2026-12-17	15M	iCode Dive: Go + TS local-first voice-first computer-use harness that also drives coding agents (early)
+lymvista__DeskDive	https://github.com/lymvista/DeskDive	a	rs(99),py(21),m(1)	Apache-2.0/MIT	2026-12-17	13M	~16 MB Rust cross-platform Skydive alternative; claims <6 ms capture; any model + stdio MCP
+nafisfaysal__OpenSkydive	https://github.com/nafisfaysal/OpenSkydive	a	swift(55),py(7),js(2)	MIT	2026-12-17	39M	Swift macOS app: on-device transcription plus separate planner model
+Nexting-ai__open-skydive	https://github.com/Nexting-ai/open-skydive	a	swift(105),py(1),js(1)	MIT	2026-12-15	20M	Swift macOS harness: local OCR, voice control, interruptible computer use; drives existing Codex/Claude Code sessions
+okyssta__opendive	https://github.com/okyssta/opendive	a	py(32)	MIT	2026-12-15	4.6M	Python provider-agnostic Skydive-style agent: streamed frames, interruptible, 50+ providers, MCP
+Rikinshah787__open-skydive	https://github.com/Rikinshah787/open-skydive	a	rs(50)	Apache-2.0/MIT	2026-12-16	23M	Rust macOS real-time voice+screen agent (Gemini Live/OpenAI Realtime, on-device reflexes, skills, MCP)
+saadkamal__opensky	https://github.com/saadkamal/opensky	a	js(190),py(8),cpp(2)	MIT	2026-12-17	31M	Electron/JS cross-platform voice/text desktop agent; ChatGPT/Gemini Live or offline Ollama+Whisper
+UllrAI__OpenSkydive	https://github.com/UllrAI/OpenSkydive	a	swift(21),js(7)	Apache-2.0	2026-12-16	9.9M	Native SwiftUI/AppKit macOS app: on-device speech, screen guidance, interruptible actions via OpenRouter
+Valen-Team__open-skydive	https://github.com/Valen-Team/open-skydive	a	js(3)	Apache-2.0	2026-12-17	8.6M	Cross-platform (Electron/Tauri-style) voice/text desktop steering with local ASR, OCR, click approval
+walidboulanouar__freefall	https://github.com/walidboulanouar/freefall	a	py(341),swift(193),rs(81)	MIT	2026-12-17	45M	Freefall: Python/Swift/Rust voice+screen agent for macOS (Win/Linux preview), any model; upstream of skywan
+wr-web__openskydive	https://github.com/wr-web/openskydive	a	py(228),tsx(7),ts(5)	Apache-2.0	2026-12-17	13M	Python real-time desktop CUA (Windows-first): live screen+voice, streaming actions, two-tier safety, virtual demo, VLA LoRA training code
+zicojiao__opendive	https://github.com/zicojiao/opendive	a	swift(39)	MIT	2026-12-17	2.6M	Early Swift macOS prototype wired directly to Gemini Live
+andykr1k__OpenComputer	https://github.com/andykr1k/OpenComputer	b	ts(16)	MIT	2026-07-22	824K	TS local-first computer-use agent in a desktop orb; local VLM via vLLM or hosted API; Linux/Win/macOS
+browser-use__browser-use	https://github.com/browser-use/browser-use	b	py(77)	MIT	2026-12-16	5.0M	Python browser automation agent (DOM/accessibility-based element indexing)
+bytebot-ai__bytebot	https://github.com/bytebot-ai/bytebot	b	ts(104),tsx(42)	Apache-2.0	2025-09-11	47M	Self-hosted containerized desktop agent (NestJS/Next.js, Linux VM desktop); media excluded
+bytedance__UI-TARS-desktop	https://github.com/bytedance/UI-TARS-desktop	b	ts(1170),tsx(282),js(15)	Apache-2.0	2026-10-09	43M	UI-TARS desktop / Agent TARS: Electron+TS GUI agent using vision-grounding model; images excluded
+e2b-dev__open-computer-use	https://github.com/e2b-dev/open-computer-use	b	py(13)	Apache-2.0	2026-10-23	1.1M	Python computer-use agent on E2B cloud desktop sandbox with open models
+iFurySt__open-computer-use	https://github.com/iFurySt/open-computer-use	b	swift(194),go(75),py(30)	MIT	2026-12-12	26M	Open reimplementation of Codex-style Computer Use as MCP server; Swift (macOS AX) + Go + Python
+microsoft__OmniParser	https://github.com/microsoft/OmniParser	b	py(27)	CC-BY-4.0	2026-11-24	40M	Screen-parsing (icon detection + captioning) for pure-vision GUI agents; code only, weights not in repo
+microsoft__UFO	https://github.com/microsoft/UFO	b	py(497),tsx(24),ts(6)	MIT	2026-10-14	23M	UFO: Windows UIA-based multi-agent desktop automation framework (Python); images excluded
+OpenInterpreter__open-interpreter	https://github.com/OpenInterpreter/open-interpreter	b	rs(6570),ts(872),py(200)	Apache-2.0	2026-12-14	170M	Open Interpreter, now a Rust coding/computer agent derived from codex-rs (see FORK_DELTA.md); *.snap excluded
+simular-ai__Agent-S	https://github.com/simular-ai/Agent-S	b	py(273),swift(243),cs(107)	Apache-2.0	2026-12-13	23M	Agent S framework: research-grade agentic computer-use (planner + grounding), Python with native helpers
+trycua__cua	https://github.com/trycua/cua	b	rs(2776),py(1799),ts(1191)	MIT	2026-12-17	282M	Cua: computer-use agent infrastructure (Rust driver/sandbox libs, Python/TS SDKs, lume VMs, benchmarks); media excluded
+AccessKit__accesskit	https://github.com/AccessKit/accesskit	c	rs(129)	Apache-2.0/MIT (+BSD LICENSE.chromium)	2026-12-16	3.4M	Rust cross-platform accessibility tree schema + platform adapters (provider side; UIA/NSAccessibility/AT-SPI)
+agent-sh__computer-use-linux	https://github.com/agent-sh/computer-use-linux	c	rs(76),py(21),ts(10)	MIT	2026-12-15	7.7M	Rust Linux desktop-control MCP server: AT-SPI trees, Wayland/X11 input, screenshots
+CursorTouch__MacOS-MCP	https://github.com/CursorTouch/MacOS-MCP	c	py(55),ts(2),swift(1)	MIT	2026-12-16	2.4M	Python MCP server controlling macOS via Accessibility API
+CursorTouch__Windows-MCP	https://github.com/CursorTouch/Windows-MCP	c	py(239)	MIT	2026-12-14	7.8M	Python MCP server controlling Windows via UI Automation tree (no vision required)
+eiz__accessibility	https://github.com/eiz/accessibility	c	rs(17)	Apache-2.0/MIT	2025-12-31	388K	Minimal Rust bindings to macOS accessibility (AXUIElement) functions
+enigo-rs__enigo	https://github.com/enigo-rs/enigo	c	rs(34),js(1)	MIT	2026-12-07	1.4M	Rust cross-platform keyboard/mouse input simulation (Win/macOS/X11/Wayland/libei)
+georgemandis__poltergeist	https://github.com/georgemandis/poltergeist	c	zig(10)	MIT	2026-11-14	836K	Zig 0.16 cross-platform accessibility CLI + C-ABI library (AXUIElement, UIA COM, Linux)
+ghostwright__ghost-os	https://github.com/ghostwright/ghost-os	c	swift(28),py(1)	MIT	2026-03-23	960K	Swift MCP server giving agents macOS computer use via AX tree, with recipes and vision sidecar
+huseyinstif__oculos	https://github.com/huseyinstif/oculos	c	rs(18),py(9),ts(3)	MIT	2026-09-28	4.3M	Rust ~3 MB single-binary daemon exposing OS accessibility tree (UIA/AX/AT-SPI2) as REST API + MCP
+hyprcat__mac-cua	https://github.com/hyprcat/mac-cua	c	py(54)	Apache-2.0	2026-04-21	1.4M	Python MCP server for background macOS app control without stealing focus/cursor
+Jackpkn__apexuse	https://github.com/Jackpkn/apexuse	c	rs(18),js(3),py(1)	MIT	2026-11-18	2.2M	Rust local-first Computer Use MCP server: native accessibility + Set-of-Mark grounding + OCR
+leexgone__uiautomation-rs	https://github.com/leexgone/uiautomation-rs	c	rs(41)	Apache-2.0	2026-12-12	1.3M	Rust wrapper for Windows UI Automation COM API
+mediar-ai__mcp-server-macos-use	https://github.com/mediar-ai/mcp-server-macos-use	c	swift(7),py(1)	BUSL-1.1 (LICENSE; package.json says MIT)	2026-09-30	500K	Swift MCP server controlling macOS apps through accessibility APIs
+mediar-ai__terminator	https://github.com/mediar-ai/terminator	c	rs(202),js(55),ts(36)	MIT	2026-06-01	8.6M	Rust Playwright-style desktop automation SDK via accessibility APIs (Windows UIA, macOS AX) + MCP agent
+munimtechnologies__munim-computer-use	https://github.com/munimtechnologies/munim-computer-use	c	rs(30),swift(18),js(4)	Apache-2.0	2026-12-14	3.9M	Accessibility-first Computer Use MCP server: Swift on macOS, Rust on Windows (UIA) and Linux (AT-SPI+X11)
+nashaofu__xcap	https://github.com/nashaofu/xcap	c	rs(53)	Apache-2.0	2026-12-13	1016K	Rust cross-platform screen/window capture library
+nut-tree__nut.js	https://github.com/nut-tree/nut.js	c	ts(127),js(14)	Apache-2.0 (package.json only; no root LICENSE file)	2024-05-01	3.0M	Node.js native desktop automation (mouse/keyboard/screen) with pluggable providers; stale since 2024
+odilia-app__atspi	https://github.com/odilia-app/atspi	c	rs(64),py(1)	Apache-2.0/MIT	2026-12-13	1.9M	Pure-Rust AT-SPI2 (Linux accessibility) client over zbus
+openclaw__AXorcist	https://github.com/openclaw/AXorcist	c	swift(183),py(2)	MIT	2026-12-12	6.9M	Swift wrapper + CLI over macOS Accessibility APIs
+shishtpal__zmouse	https://github.com/shishtpal/zmouse	c	zig(12),ts(1)	MIT (README only; no LICENSE file)	2026-02-18	604K	Zig Windows mouse/keyboard controller library with CLI/HTTP API and record/replay
+steipete__macos-automator-mcp	https://github.com/steipete/macos-automator-mcp	c	ts(24)	MIT	2026-09-12	6.9M	TS MCP server running AppleScript/JXA automation on macOS
+The-Best-Codes__computer-use-rs	https://github.com/The-Best-Codes/computer-use-rs	c	rs(40)	Apache-2.0/MIT	2026-11-17	924K	Rust cross-platform computer-use primitives library: AX tree, window screenshots, AX actions + synthetic input
+tmc__axmcp	https://github.com/tmc/axmcp	c	go(502),swift(2),py(1)	MIT	2026-12-03	5.7M	Go macOS automation toolkit: MCP servers + CLIs over the Accessibility API (apps, Xcode, simulators)
+vercel-labs__agent-desktop	https://github.com/vercel-labs/agent-desktop	c	rs(3167),py(177),js(29)	Apache-2.0	2026-12-16	45M	Rust CLI for agents driving desktop apps via OS accessibility tree (macOS/Win/Linux); assets excluded
+watzon__semantouch	https://github.com/watzon/semantouch	c	swift(151),rs(29),js(23)	MIT	2026-07-15	5.4M	Native macOS computer use for MCP clients (Swift + Rust)
+xa11y__xa11y	https://github.com/xa11y/xa11y	c	py(166),rs(153),js(42)	MIT	2026-12-16	15M	Rust cross-platform accessibility client library (AX/UIA/AT-SPI2) with CSS-like selectors; Python/JS bindings
+zavora-ai__computer-use-mcp	https://github.com/zavora-ai/computer-use-mcp	c	ts(114),rs(38),py(19)	MIT	2026-12-11	41M	MCP server for Windows/macOS computer control with Rust NAPI native module (TS wrapper)
+aspelund__earshot	https://github.com/aspelund/earshot	d	py(35),rs(23)	NONE (no license file)	2025-12-26	1.2M	Local real-time speech-to-speech assistant pipeline (Python + Rust), open-weight models; no weights in repo
+mrtozner__vox	https://github.com/mrtozner/vox	d	rs(125),py(2)	Apache-2.0/MIT/GPL-3.0 (three LICENSE files)	2026-11-23	33M	Rust voice AI runtime/CLI: VAD, STT, speaker ID, TTS, full-duplex chat with local LLM
+SaynaAI__sayna	https://github.com/SaynaAI/sayna	d	rs(174)	Apache-2.0	2026-05-30	11M	Rust real-time voice server: unified STT/TTS over WebSocket/REST, Silero VAD, turn detection

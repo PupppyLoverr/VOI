@@ -142,6 +142,8 @@ pub fn build(b: *std.Build) void {
     const app_lib_step = b.step("app-lib", "Build the engine as a static library for the desktop app");
     app_lib_step.dependOn(&b.addInstallArtifact(app_lib, .{}).step);
 
+    addGlideSteps(b, target, optimize);
+
     // A single-threaded build that reaches the gateway's cancel watcher must
     // not compile, because the watcher runs beside its request
     // (`spawn_gateway_cancel_watcher` in src/gateway/client.zig). This step
@@ -1122,4 +1124,41 @@ fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
         break :blk created;
     };
     mod.addImport("cold_blobs", cold_blobs);
+}
+
+/// The Glide computer-use engine (`src/glide/`) builds and tests on its own:
+/// it imports nothing outside its folder. `glide-lib` exists to measure its
+/// size; the app gets the same code through `src/app_entry.zig`.
+fn addGlideSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const glide_module = b.createModule(.{
+        .root_source_file = b.path("src/glide/glide.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const glide_tests = b.addTest(.{ .name = "glide-tests", .root_module = glide_module });
+    const glide_test_step = b.step("glide-test", "Run the Glide computer-use engine tests");
+    glide_test_step.dependOn(&runTests(b, glide_tests).step);
+
+    const glide_lib = b.addLibrary(.{
+        .name = "vouy_glide",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/glide/abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = optimize != .debug,
+            .unwind_tables = .none,
+            .error_tracing = false,
+        }),
+    });
+    const glide_lib_step = b.step("glide-lib", "Build the Glide engine alone as a static library, to measure its size");
+    glide_lib_step.dependOn(&b.addInstallArtifact(glide_lib, .{}).step);
+
+    // Compiling the tests for another target type-checks that OS's backend
+    // without running it, e.g. `zig build glide-check -Dtarget=aarch64-macos`.
+    const glide_check_step = b.step("glide-check", "Compile the Glide engine and its tests for -Dtarget without running them");
+    glide_check_step.dependOn(&glide_tests.step);
+    glide_check_step.dependOn(&glide_lib.step);
 }
