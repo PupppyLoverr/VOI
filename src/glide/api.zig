@@ -12,6 +12,10 @@
 //! `"fresh": false`, and `find` reuses the last snapshot unless
 //! `"fresh": true`. A `diff` request gets the full text when the last
 //! snapshot was taken inside `do` or `find`, since the caller never saw it.
+//!
+//! `rev` names what the caller last saw: it moves only when a capture's text
+//! would differ (`dom.Snapshot.digest`), so a re-read of an unchanged window
+//! inside `do` does not make the caller's ids stale.
 
 const std = @import("std");
 const dom = @import("dom.zig");
@@ -27,10 +31,20 @@ const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 const E = error{ OutOfMemory, WriteFailed };
 
-pub const Code = enum { bad_request, unsupported, permission, not_found, action_failed, blocked, needs_confirmation, internal };
+pub const Code = enum { bad_request, unsupported, permission, not_found, action_failed, blocked, needs_confirmation, internal, stale, halted };
+
+/// The emergency stop, set by `halt` and cleared by `resume`. Process-wide
+/// and atomic: the app's stop button calls `halt` without waiting for the
+/// call in flight, which may be half-way through a batch. Every act, input
+/// and do (and each batch step, and each synthetic event of a fallback)
+/// checks it first.
+var halted: std.atomic.Value(bool) = .init(false);
+const halted_msg = "stopped by the user (emergency stop); nothing runs until the user resumes";
 
 pub const default_max_nodes = 300;
 pub const max_max_nodes = 2000;
+/// The wall-clock budget of tier 1's second, whole-window read.
+const full_read_ms = 1500;
 const max_request = 1 << 20;
 
 /// Per-request state: the arena everything temporary lives in and the JSON
@@ -44,6 +58,9 @@ const Ctx = struct {
     /// Set when the reply hands the request to a model (`done: false`): it
     /// is `ok`, but nothing was done, so a batch must not go on as if it was.
     handed_off: bool = false,
+    /// The op acts on the desktop (act, do, input): its failures say
+    /// `"delivery":"not_delivered"`.
+    acting: bool = false,
 
     fn field(c: *Ctx, name: []const u8, v: anytype) E!void {
         try c.js.objectField(name);
@@ -60,13 +77,27 @@ const Ctx = struct {
         return true;
     }
 
-    /// Writes a failure reply and returns false.
-    fn fail(c: *Ctx, code: Code, comptime fmt: []const u8, args: anytype) E!bool {
+    /// Begins a failure reply; the caller adds fields and ends it.
+    fn failOpen(c: *Ctx, code: Code, comptime fmt: []const u8, args: anytype) E!void {
         c.code = code;
         c.msg = try std.fmt.allocPrint(c.a, fmt, args);
         try c.begin(false);
         try c.field("code", @tagName(code));
         try c.field("error", c.msg);
+        if (c.acting) try c.field("delivery", "not_delivered");
+    }
+
+    /// Writes a `halted` reply when the emergency stop came on while this
+    /// request ran (a window read can take seconds); returns true when it did.
+    fn stopped(c: *Ctx) E!bool {
+        if (!halted.load(.acquire)) return false;
+        _ = try c.fail(.halted, halted_msg, .{});
+        return true;
+    }
+
+    /// Writes a failure reply and returns false.
+    fn fail(c: *Ctx, code: Code, comptime fmt: []const u8, args: anytype) E!bool {
+        try c.failOpen(code, fmt, args);
         _ = try c.end();
         return false;
     }
@@ -105,6 +136,18 @@ pub const Mode = struct {
 
 pub const Via = enum { element, input };
 
+/// How an element action went: its route and, after a `set_value` the
+/// backend could read back, whether the element now holds the value.
+const Outcome = struct { via: Via, verified: ?bool = null, observed: ?[]const u8 = null };
+
+/// `delivery`, then `verified` and `observed` when there was a read-back.
+fn writeOutcome(c: *Ctx, o: Outcome) E!void {
+    const sure = o.via == .element and (o.verified orelse true);
+    try c.field("delivery", if (sure) "delivered" else "unverified");
+    if (o.verified) |v| try c.field("verified", v);
+    if (o.observed) |v| try c.field("observed", v);
+}
+
 pub fn Engine(comptime P: type) type {
     return struct {
         const Self = @This();
@@ -121,6 +164,10 @@ pub fn Engine(comptime P: type) type {
         next_id: u32 = 1,
         mask_apps: std.ArrayList([]const u8) = .empty,
         confirm_destructive: bool = true,
+        /// The revision of what `snap` shows; 0 before the first snapshot.
+        rev: u32 = 0,
+        /// `snap`'s digest when `rev` last moved.
+        digest: u64 = 0,
 
         /// Releases the snapshot's handles and the config. Use the same
         /// allocator as for every `handle` call.
@@ -153,8 +200,14 @@ pub fn Engine(comptime P: type) type {
         }
 
         fn dispatch(self: *Self, c: *Ctx, o: *const Object) E!bool {
+            c.acting = false;
             const op = plan.getStr(o, "op") orelse return c.fail(.bad_request, "request needs an \"op\" string", .{});
-            const ops = .{ "probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config" };
+            c.acting = std.mem.eql(u8, op, "act") or std.mem.eql(u8, op, "do") or std.mem.eql(u8, op, "input");
+            if (c.acting or std.mem.eql(u8, op, "batch")) {
+                if (halted.load(.acquire)) return c.fail(.halted, halted_msg, .{});
+                if (try self.staleRev(c, o)) return false;
+            }
+            const ops = .{ "probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config", "halt", "resume" };
             inline for (ops) |name| {
                 if (std.mem.eql(u8, op, name)) return @field(Self, "op_" ++ name)(self, c, o);
             }
@@ -174,23 +227,26 @@ pub fn Engine(comptime P: type) type {
             self.snap = s;
             self.shown = shown;
             self.next_id = s.next_id;
+            const d = s.digest();
+            // 0 means "no snapshot yet" and never names one, also after a wrap.
+            if (self.rev == 0 or d != self.digest) self.rev = @max(1, self.rev +% 1);
+            self.digest = d;
         }
-
-        const Captured = struct { snap: *dom.Snapshot, truncated: bool };
 
         /// Captures, masks, prunes and assigns ids (carried over from the
         /// current snapshot). The caller owns the result.
-        fn capture(self: *Self, gpa: Allocator, max_nodes: usize, app: []const u8) backend.Error!Captured {
+        fn capture(self: *Self, gpa: Allocator, opts: backend.CaptureOptions) backend.Error!*dom.Snapshot {
             const s = try gpa.create(dom.Snapshot);
             s.* = dom.Snapshot.init(gpa);
-            var b: dom.Builder = .{ .snap = s, .max_nodes = max_nodes };
-            P.capture(&b, .{ .max_nodes = max_nodes, .app = app }) catch |e| {
+            var b: dom.Builder = .{ .snap = s, .max_nodes = opts.max_nodes };
+            P.capture(&b, opts) catch |e| {
                 dropSnapshot(gpa, s);
                 return e;
             };
             s.backend = P.name;
-            s.by_name = app.len > 0;
-            const truncated = b.full();
+            s.by_name = opts.app.len > 0;
+            s.truncated = b.full();
+            if (s.truncated) s.complete = false;
             if (safety.isSensitiveApp(s.app, s.window, self.mask_apps.items)) {
                 // Nothing from this window leaves the engine, not even handles.
                 // The window title of a password manager can name the item.
@@ -204,15 +260,60 @@ pub fn Engine(comptime P: type) type {
                 dropSnapshot(gpa, s);
                 return error.OutOfMemory;
             };
-            return .{ .snap = s, .truncated = truncated };
+            return s;
         }
 
         /// The current snapshot, or a new one when there is none or `fresh`.
         fn ensureSnapshot(self: *Self, gpa: Allocator, fresh: bool) backend.Error!*dom.Snapshot {
             if (self.snap) |s| if (!fresh) return s;
-            const cap = try self.capture(gpa, default_max_nodes, "");
-            self.replace(gpa, cap.snap, false);
-            return cap.snap;
+            return self.recapture(gpa, .{ .max_nodes = default_max_nodes });
+        }
+
+        /// Reads the focused window into a snapshot the caller has not seen.
+        fn recapture(self: *Self, gpa: Allocator, opts: backend.CaptureOptions) backend.Error!*dom.Snapshot {
+            const s = try self.capture(gpa, opts);
+            self.replace(gpa, s, false);
+            return s;
+        }
+
+        /// Writes `s` as text (a diff against the current snapshot when asked
+        /// and possible; `query` filters a full text) and makes it current.
+        /// Returns whether the text is a diff.
+        fn present(self: *Self, c: *Ctx, s: *dom.Snapshot, want_diff: bool, query: []const u8, text: *std.Io.Writer) E!bool {
+            const prev = self.snap;
+            // A read cut short by a deadline or a hung app would diff its
+            // unread nodes as removed: send the whole text instead.
+            const diff = want_diff and query.len == 0 and prev != null and self.shown and
+                !prev.?.masked and !s.masked and sameWindow(prev.?, s) and (s.complete or s.truncated);
+            {
+                errdefer dropSnapshot(c.gpa, s);
+                if (diff) {
+                    _ = try dom.writeDiff(text, c.a, prev.?, s);
+                } else {
+                    const filter = if (query.len > 0) try dom.queryFilter(c.a, s, query) else null;
+                    _ = try dom.render(text, s, filter);
+                }
+            }
+            // A filtered snapshot showed only part of the window.
+            self.replace(c.gpa, s, query.len == 0);
+            return diff;
+        }
+
+        /// Refuses a request naming a snapshot revision (`rev`) other than the
+        /// current one before anything is sent: its ids and coordinates come
+        /// from a screen the caller no longer sees. Returns true when it did.
+        fn staleRev(self: *Self, c: *Ctx, o: *const Object) E!bool {
+            const v = o.get("rev") orelse return false;
+            if (v == .null) return false;
+            const want = plan.parseId(v) orelse {
+                _ = try c.fail(.bad_request, "rev must be a positive integer from a snapshot reply", .{});
+                return true;
+            };
+            if (self.snap != null and want == self.rev) return false;
+            try c.failOpen(.stale, "snapshot rev {d} is out of date (now rev {d}): the screen changed; take a new snapshot and use its ids", .{ want, self.rev });
+            try c.field("rev", self.rev);
+            _ = try c.end();
+            return true;
         }
 
         const View = struct { screen: dom.Rect = .{}, cx: i32 = 0, cy: i32 = 0 };
@@ -223,9 +324,8 @@ pub fn Engine(comptime P: type) type {
             var tmp: ?*dom.Snapshot = null;
             defer if (tmp) |t| dropSnapshot(gpa, t);
             const s = self.snap orelse blk: {
-                const cap = try self.capture(gpa, 4, "");
-                tmp = cap.snap;
-                break :blk cap.snap;
+                tmp = try self.capture(gpa, .{ .max_nodes = 4 });
+                break :blk tmp.?;
             };
             var r = s.screen;
             for (s.nodes.items) |*n| if ((n.role == .window or n.role == .dialog) and !n.bounds.isEmpty()) {
@@ -241,7 +341,7 @@ pub fn Engine(comptime P: type) type {
 
         // ---- acting ----
 
-        const ActError = backend.Error || error{NeedsConfirm};
+        const ActError = backend.Error || error{ NeedsConfirm, Halted };
 
         /// Acts on a node of `s`: the element action first, then (unless
         /// `ghost`) synthetic input at the node. `live` skips the element
@@ -249,6 +349,9 @@ pub fn Engine(comptime P: type) type {
         /// failed `focus` on a "Send" button would send: unless `confirmed`,
         /// that returns `NeedsConfirm` instead.
         fn actOn(s: *const dom.Snapshot, node: *const dom.Node, action: backend.Action, value: []const u8, mode: Mode, confirmed: bool) ActError!Via {
+            // `do` may have spent seconds reading the window since `dispatch`
+            // checked the stop.
+            if (halted.load(.acquire)) return error.Halted;
             const risky = !confirmed and safety.classify(node.label()) != null;
             if (!mode.live and node.handle != 0) {
                 if (P.perform(node.handle, action, value)) |_| return .element else |e| switch (e) {
@@ -284,23 +387,42 @@ pub fn Engine(comptime P: type) type {
 
         /// A click at the node's centre (right click for `show_menu`); for
         /// `set_value`, focus, select all and type.
-        fn inputFallback(node: *const dom.Node, action: backend.Action, value: []const u8, live: bool) backend.Error!void {
+        fn inputFallback(node: *const dom.Node, action: backend.Action, value: []const u8, live: bool) ActError!void {
             const x = node.bounds.centerX();
             const y = node.bounds.centerY();
             switch (action) {
                 .set_value => {
                     const focused = !live and node.handle != 0 and if (P.perform(node.handle, .focus, "")) |_| true else |_| false;
-                    if (!focused) try P.input(.{ .click = .{ .x = x, .y = y } });
-                    try P.input(.{ .key = .{ .key = "a", .mods = phrase.primary } });
-                    if (value.len == 0) {
-                        try P.input(.{ .key = .{ .key = "backspace" } });
-                    } else {
-                        try P.input(.{ .text = value });
-                    }
+                    if (!focused) try post(.{ .click = .{ .x = x, .y = y } });
+                    try post(.{ .key = .{ .key = "a", .mods = phrase.primary } });
+                    try post(if (value.len == 0) .{ .key = .{ .key = "backspace" } } else .{ .text = value });
                 },
-                .show_menu => try P.input(.{ .click = .{ .x = x, .y = y, .button = .right } }),
-                else => try P.input(.{ .click = .{ .x = x, .y = y } }),
+                .show_menu => try post(.{ .click = .{ .x = x, .y = y, .button = .right } }),
+                else => try post(.{ .click = .{ .x = x, .y = y } }),
             }
+        }
+
+        /// One synthetic event, unless the emergency stop is on.
+        fn post(ev: backend.InputEvent) ActError!void {
+            if (halted.load(.acquire)) return error.Halted;
+            return P.input(ev);
+        }
+
+        /// After an element `set_value`, reads the value back when the
+        /// backend can (`readValue`). Never for password fields: their
+        /// content is not read at all.
+        fn readBack(a: Allocator, node: *const dom.Node, action: backend.Action, via: Via, value: []const u8) E!Outcome {
+            var out: Outcome = .{ .via = via };
+            if (comptime !@hasDecl(P, "readValue")) return out;
+            if (via != .element or action != .set_value or node.states.password or node.handle == 0) return out;
+            var buf: [1024]u8 = undefined;
+            const got = P.readValue(node.handle, &buf) orelse return out;
+            const ws = " \t\r\n";
+            const ok = std.mem.eql(u8, std.mem.trim(u8, got, ws), std.mem.trim(u8, value, ws)) or
+                (got.len == buf.len and std.mem.startsWith(u8, value, got));
+            out.verified = ok;
+            if (!ok) out.observed = try dom.cleanText(a, got, 200);
+            return out;
         }
 
         /// Writes a `needs_confirmation` reply when the step is destructive
@@ -312,11 +434,7 @@ pub fn Engine(comptime P: type) type {
                 what = typed;
                 break :blk safety.classifyTyped(typed);
             } orelse return false;
-            c.code = .needs_confirmation;
-            c.msg = try std.fmt.allocPrint(c.a, "\"{s}\" {s}. Confirm to continue.", .{ try esc(c, what, 60), kind.describe() });
-            try c.begin(false);
-            try c.field("code", "needs_confirmation");
-            try c.field("error", c.msg);
+            try c.failOpen(.needs_confirmation, "\"{s}\" {s}. Confirm to continue.", .{ try esc(c, what, 60), kind.describe() });
             try c.field("kind", @tagName(kind));
             try c.js.objectField("steps");
             try c.js.beginArray();
@@ -348,6 +466,24 @@ pub fn Engine(comptime P: type) type {
             try c.field("input", p.input);
             try c.field("reason", p.reason);
             try c.field("version", glide.version);
+            try c.field("halted", halted.load(.acquire));
+            return c.end();
+        }
+
+        // `halt` and `resume` touch only the latch, never `self`, so the app
+        // may call them while another call is running.
+
+        fn op_halt(_: *Self, c: *Ctx, _: *const Object) E!bool {
+            halted.store(true, .release);
+            try c.begin(true);
+            try c.field("halted", true);
+            return c.end();
+        }
+
+        fn op_resume(_: *Self, c: *Ctx, _: *const Object) E!bool {
+            halted.store(false, .release);
+            try c.begin(true);
+            try c.field("halted", false);
             return c.end();
         }
 
@@ -357,23 +493,11 @@ pub fn Engine(comptime P: type) type {
             const app = strField(o, "app") orelse return c.fail(.bad_request, "app must be a string", .{});
             // Capped: the filter tests every word against every node.
             const query = dom.truncateUtf8(strField(o, "query") orelse return c.fail(.bad_request, "query must be a string", .{}), 200);
-            const cap = self.capture(c.gpa, @intCast(max_nodes), app) catch |e| return c.backendFail(e, "snapshot", P.probe().reason);
-            const s = cap.snap;
+            const deadline = intField(o, "deadline_ms", 0, 0, 60_000) orelse return c.fail(.bad_request, "deadline_ms must be a number", .{});
+            const s = self.capture(c.gpa, .{ .max_nodes = @intCast(max_nodes), .app = app, .deadline_ms = @intCast(deadline) }) catch |e|
+                return c.backendFail(e, "snapshot", P.probe().reason);
             var text: std.Io.Writer.Allocating = .init(c.a);
-            const prev = self.snap;
-            const diff = plan.getBool(o, "diff") and query.len == 0 and prev != null and self.shown and
-                !prev.?.masked and !s.masked and sameWindow(prev.?, s);
-            {
-                errdefer dropSnapshot(c.gpa, s);
-                if (diff) {
-                    _ = try dom.writeDiff(&text.writer, c.a, prev.?, s);
-                } else {
-                    const filter = if (query.len > 0) try dom.queryFilter(c.a, s, query) else null;
-                    _ = try dom.render(&text.writer, s, filter);
-                }
-            }
-            // A filtered snapshot showed only part of the window.
-            self.replace(c.gpa, s, query.len == 0);
+            const diff = try self.present(c, s, plan.getBool(o, "diff"), query, &text.writer);
             try c.begin(true);
             try c.field("app", s.app);
             try c.field("window", s.window);
@@ -382,7 +506,9 @@ pub fn Engine(comptime P: type) type {
             try c.field("nodes", s.keptCount());
             try c.field("masked", s.masked);
             try c.field("diff", diff);
-            try c.field("truncated", cap.truncated);
+            try c.field("truncated", s.truncated);
+            try c.field("complete", s.complete);
+            try c.field("rev", self.rev);
             try c.field("text", text.written());
             return c.end();
         }
@@ -405,13 +531,39 @@ pub fn Engine(comptime P: type) type {
                     _ = try self.gate(c, node.label(), "", false, step);
                     return false;
                 },
+                error.Halted => return c.fail(.halted, halted_msg, .{}),
                 else => |be| return c.backendFail(be, @tagName(action), ""),
             };
+            const out = try readBack(c.a, node, action, via, value);
+            const app = if (s.by_name) s.app else "";
+            // The budget of the snapshot acted on, so a big window does not
+            // diff as hundreds of removals.
+            const read = s.nodes.items.len;
+            const budget = if (s.truncated) read else @min(max_max_nodes, @max(default_max_nodes, read + 1));
             try c.begin(true);
             try c.js.objectField("id");
             try c.js.print("\"e{d}\"", .{id});
             try c.field("via", @tagName(via));
+            try writeOutcome(c, out);
+            // `node` and `s` are freed once the new snapshot replaces them.
+            if (plan.getBool(o, "observe")) try self.observe(c, app, budget);
             return c.end();
+        }
+
+        /// Reads the window again after an action and adds what changed to
+        /// the reply: `rev`, `complete` and `diff` (a diff against the
+        /// snapshot acted on, or the full text when the window changed).
+        /// Nothing is added when the read fails; the action still happened.
+        fn observe(self: *Self, c: *Ctx, app: []const u8, max_nodes: usize) E!void {
+            const s = self.capture(c.gpa, .{ .max_nodes = max_nodes, .app = app }) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            var text: std.Io.Writer.Allocating = .init(c.a);
+            _ = try self.present(c, s, true, "", &text.writer);
+            try c.field("rev", self.rev);
+            try c.field("complete", s.complete);
+            try c.field("diff", text.written());
         }
 
         fn op_find(self: *Self, c: *Ctx, o: *const Object) E!bool {
@@ -421,6 +573,8 @@ pub fn Engine(comptime P: type) type {
             var out: [20]resolve.Match = undefined;
             const top = resolve.rank(s, query, .{}, out[0..@intCast(limit)]);
             try c.begin(true);
+            try c.field("rev", self.rev);
+            try c.field("complete", s.complete);
             try c.js.objectField("matches");
             try c.js.beginArray();
             for (top) |m| {
@@ -456,41 +610,43 @@ pub fn Engine(comptime P: type) type {
                     if (oa.or_element and self.snap != null) {
                         const t: phrase.Target = .{ .verb = .open, .text = oa.name };
                         if (try self.tierOne(c, t, confirm, mode, fresh, true)) |ok| return ok;
+                        if (try c.stopped()) return false;
                     }
                     P.openApp(oa.name) catch |e| {
                         if (e == error.NotFound) return c.needsModel(try std.fmt.allocPrint(c.a, "no app named \"{s}\"", .{try esc(c, oa.name, 80)}));
                         return c.backendFail(e, "open app", "");
                     };
-                    return tierZero(c, &.{.{ .action = "open_app", .text = oa.name }}, try say(c, "Opened {s}", .{try esc(c, oa.name, 80)}));
+                    return tierZero(c, true, &.{.{ .action = "open_app", .text = oa.name }}, try say(c, "Opened {s}", .{try esc(c, oa.name, 80)}));
                 },
                 .open_url => |u| {
                     const url = if (std.mem.indexOf(u8, u, "://") != null) u else try std.mem.concat(c.a, u8, &.{ "https://", u });
                     P.openUrl(url) catch |e| return c.backendFail(e, "open url", "");
-                    return tierZero(c, &.{.{ .action = "open_url", .text = url }}, try say(c, "Opened {s}", .{url}));
+                    return tierZero(c, true, &.{.{ .action = "open_url", .text = url }}, try say(c, "Opened {s}", .{url}));
                 },
                 .scroll => |sc| {
                     const v = self.view(c.gpa) catch |e| return c.backendFail(e, "scroll", P.probe().reason);
+                    if (try c.stopped()) return false;
                     P.input(.{ .scroll = .{ .x = v.cx, .y = v.cy, .dx = sc.dx, .dy = sc.dy } }) catch |e| return c.backendFail(e, "scroll", P.probe().reason);
                     const dir = if (sc.dy > 0) "up" else if (sc.dy < 0) "down" else if (sc.dx < 0) "left" else "right";
-                    return tierZero(c, &.{.{ .action = "scroll", .dx = sc.dx, .dy = sc.dy }}, try say(c, "Scrolled {s}", .{dir}));
+                    return tierZero(c, false, &.{.{ .action = "scroll", .dx = sc.dx, .dy = sc.dy }}, try say(c, "Scrolled {s}", .{dir}));
                 },
                 .key => |k| {
                     P.input(.{ .key = .{ .key = k.key, .mods = k.mods } }) catch |e| return c.backendFail(e, "key", P.probe().reason);
                     const combo = try comboText(c.a, k);
-                    return tierZero(c, &.{.{ .action = "key", .text = combo }}, try say(c, "Pressed {s}", .{combo}));
+                    return tierZero(c, false, &.{.{ .action = "key", .text = combo }}, try say(c, "Pressed {s}", .{combo}));
                 },
                 .type_text => |t| {
                     const step: StepInfo = .{ .action_name = "type", .value = t };
                     if (try self.gate(c, "", t, confirm, step)) return false;
                     P.input(.{ .text = t }) catch |e| return c.backendFail(e, "type", P.probe().reason);
-                    return tierZero(c, &.{.{ .action = "type", .text = t }}, "Typed the text");
+                    return tierZero(c, false, &.{.{ .action = "type", .text = t }}, "Typed the text");
                 },
                 .find => |t| {
                     const k: phrase.Combo = phrase.shortcut("find").?;
                     P.input(.{ .key = .{ .key = k.key, .mods = k.mods } }) catch |e| return c.backendFail(e, "find", P.probe().reason);
                     P.input(.{ .text = t }) catch |e| return c.backendFail(e, "find", P.probe().reason);
                     const combo = try comboText(c.a, k);
-                    return tierZero(c, &.{ .{ .action = "key", .text = combo }, .{ .action = "type", .text = t } }, try say(c, "Searching for {s}", .{try esc(c, t, 80)}));
+                    return tierZero(c, false, &.{ .{ .action = "key", .text = combo }, .{ .action = "type", .text = t } }, try say(c, "Searching for {s}", .{try esc(c, t, 80)}));
                 },
                 .target => |t| {
                     if (try self.tierOne(c, t, confirm, mode, fresh, false)) |ok| return ok;
@@ -512,6 +668,16 @@ pub fn Engine(comptime P: type) type {
             while (true) : (attempt += 1) {
                 var out: [4]resolve.Match = undefined;
                 const m = resolve.accept(resolve.rank(s, t.text, .{ .verb = t.verb, .role = t.role }, &out)) orelse return null;
+                // A tree read only in part may hide a second match: read the
+                // whole window once when only the node budget cut it short.
+                if (!s.complete) {
+                    if (!s.truncated or s.nodes.items.len >= max_max_nodes)
+                        return try c.needsModel("the window was read only in part, so the match may not be unique");
+                    // 2000 nodes rarely fit the backends' default 250 ms.
+                    s = self.recapture(c.gpa, .{ .max_nodes = max_max_nodes, .deadline_ms = full_read_ms }) catch |e| return try c.backendFail(e, "snapshot", P.probe().reason);
+                    fresh_now = true;
+                    continue;
+                }
                 const node = &s.nodes.items[m.index];
                 const action: backend.Action = switch (t.verb) {
                     .click, .open => .press,
@@ -541,6 +707,7 @@ pub fn Engine(comptime P: type) type {
                         _ = try self.gate(c, label, "", false, step);
                         return false;
                     },
+                    error.Halted => return try c.fail(.halted, halted_msg, .{}),
                     else => |be| {
                         // A stale handle: look again once, then retry.
                         if (be == error.NotFound and !fresh_now and attempt == 0) {
@@ -560,6 +727,8 @@ pub fn Engine(comptime P: type) type {
                 done_step.via = via;
                 try writeStep(c, done_step);
                 try c.js.endArray();
+                const res = try readBack(c.a, node, action, via, t.value);
+                try writeOutcome(c, res);
                 const what = switch (t.verb) {
                     .click, .open => "Pressed",
                     .select => "Selected",
@@ -571,7 +740,9 @@ pub fn Engine(comptime P: type) type {
                     .collapse => "Collapsed",
                     .set => "Set",
                 };
-                const msg = if (t.verb == .set)
+                const msg = if (res.observed) |v|
+                    try say(c, "Set {s}, but it reads {s}", .{ try esc(c, label, 80), try esc(c, v, 80) })
+                else if (t.verb == .set)
                     try say(c, "Set {s} to {s}", .{ try esc(c, label, 80), try esc(c, t.value, 80) })
                 else
                     try say(c, "{s} {s}", .{ what, try esc(c, label, 80) });
@@ -647,8 +818,10 @@ pub fn Engine(comptime P: type) type {
             if (event == .text) {
                 if (try self.gate(c, "", event.text, plan.getBool(o, "confirm"), .{ .action_name = "type", .value = event.text })) return false;
             }
+            if (try c.stopped()) return false;
             P.input(event) catch |e| return c.backendFail(e, "input", P.probe().reason);
             try c.begin(true);
+            try c.field("delivery", "unverified");
             return c.end();
         }
 
@@ -683,15 +856,19 @@ pub fn Engine(comptime P: type) type {
             var failed: ?struct { n: usize, code: Code, msg: []const u8 } = null;
             for (steps.?.array.items, 1..) |step, n| {
                 sub.handed_off = false;
+                sub.code = .internal;
+                // `dispatch` checks the emergency stop before every step.
                 const ok = try self.dispatch(&sub, &step.object);
                 // A `do` that needs a model did nothing; later steps may
                 // depend on it.
                 const done = ok and !sub.handed_off;
-                if (!done and failed == null) failed = if (ok)
+                // A stop outranks an earlier failure: the app shows it.
+                const stop = !ok and sub.code == .halted;
+                if (!done and (failed == null or stop)) failed = if (ok)
                     .{ .n = n, .code = .not_found, .msg = "needs a model; nothing was done" }
                 else
                     .{ .n = n, .code = sub.code, .msg = sub.msg };
-                if (!done and !cont) break;
+                if (!done and (!cont or stop)) break;
             }
             try sub.js.endArray();
             try c.begin(failed == null);
@@ -777,7 +954,9 @@ fn writeStep(c: *Ctx, s: StepInfo) E!void {
 
 const ZeroStep = struct { action: []const u8, text: []const u8 = "", dx: i32 = 0, dy: i32 = 0 };
 
-fn tierZero(c: *Ctx, steps: []const ZeroStep, msg: []const u8) E!bool {
+/// `sent`: the OS took the request (opening an app or URL), as opposed to
+/// synthetic input that nothing reads back.
+fn tierZero(c: *Ctx, sent: bool, steps: []const ZeroStep, msg: []const u8) E!bool {
     try c.begin(true);
     try c.field("done", true);
     try c.field("tier", 0);
@@ -796,6 +975,7 @@ fn tierZero(c: *Ctx, steps: []const ZeroStep, msg: []const u8) E!bool {
         try c.js.endObject();
     }
     try c.js.endArray();
+    try c.field("delivery", if (sent) "delivered" else "unverified");
     try c.field("say", msg);
     return c.end();
 }
@@ -859,7 +1039,10 @@ fn strField(o: *const Object, name: []const u8) ?[]const u8 {
 var global: Engine(backend.Platform) = .{};
 
 /// Runs one request on the process-wide engine (see `abi.zig`). Calls must
-/// not overlap, and must all use the same allocator.
+/// all use the same allocator and must not overlap, except `halt` and
+/// `resume`: they touch only an atomic latch, so the app may send them from
+/// any thread without its call lock while another call runs (the allocator
+/// must then be thread-safe, as `abi.zig`'s malloc is).
 pub fn handle(gpa: Allocator, req: []const u8) error{OutOfMemory}![]u8 {
     return global.handle(gpa, req);
 }
@@ -920,6 +1103,7 @@ fn setup() TestEngine {
 }
 
 fn teardown(e: *TestEngine) !void {
+    halted.store(false, .release);
     e.deinit(testing.allocator);
     try testing.expectEqual(fake.retained, fake.released);
     fake.reset();
@@ -1207,7 +1391,7 @@ test "batch" {
     fake.clearLog();
     try expectReply(&e,
         \\{"op":"batch","steps":[{"op":"act","id":"e4","action":"set_value","value":"x"},{"op":"act","id":"e2","action":"press"}]}
-    , &.{"{\"ok\":true,\"results\":[{\"ok\":true,\"id\":\"e4\",\"via\":\"element\"},{\"ok\":true,\"id\":\"e2\",\"via\":\"element\"}]}"});
+    , &.{"{\"ok\":true,\"results\":[{\"ok\":true,\"id\":\"e4\",\"via\":\"element\",\"delivery\":\"delivered\",\"verified\":true},{\"ok\":true,\"id\":\"e2\",\"via\":\"element\",\"delivery\":\"delivered\"}]}"});
     try expectLog("perform set_value \"Title\" = \"x\"\nperform press \"Export PDF\"\n");
     try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"act\",\"id\":\"e42\",\"action\":\"press\"}]}", &.{ "\"code\":\"bad_request\"", "step 1: no element e42" });
     try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"config\",\"confirm_destructive\":false}]}", &.{"not allowed in a batch"});
@@ -1217,7 +1401,7 @@ test "batch" {
     ;
     try expectReply(&e, "{\"op\":\"batch\"," ++ steps ++ "}", &.{ "\"ok\":false", "\"code\":\"action_failed\"", "step 1: press failed" });
     try expectLog("");
-    try expectReply(&e, "{\"op\":\"batch\",\"continue_on_error\":true," ++ steps ++ "}", &.{ "\"ok\":false", "{\"ok\":true}]" });
+    try expectReply(&e, "{\"op\":\"batch\",\"continue_on_error\":true," ++ steps ++ "}", &.{ "\"ok\":false", "\"delivery\":\"not_delivered\"}", "{\"ok\":true,\"delivery\":\"unverified\"}]" });
     try expectLog("input text \"after\"\n");
 }
 
@@ -1281,4 +1465,203 @@ test "classify and config" {
     try expectReply(&e, "{\"op\":\"config\",\"confirm_destructive\":\"no\"}", &.{"\"code\":\"bad_request\""});
     try expectReply(&e, "{\"op\":\"config\"}", &.{"\"mask_apps\":[\"editor\"]"});
     try expectReply(&e, "{\"op\":\"config\",\"mask_apps\":[]}", &.{"\"mask_apps\":[]"});
+}
+
+test "rev: acting on an old snapshot is refused" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":1}", &.{ "\"code\":\"stale\"", "\"delivery\":\"not_delivered\"", "\"rev\":0" });
+    try expectReply(&e, "{\"op\":\"snapshot\"}", &.{ "\"rev\":1", "\"complete\":true" });
+    // An unchanged window keeps its revision, also when read inside `do` and `find`.
+    try expectReply(&e, "{\"op\":\"snapshot\",\"diff\":true}", &.{"\"rev\":1"});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\",\"rev\":1}", &.{"\"done\":true"});
+    try expectReply(&e, "{\"op\":\"find\",\"query\":\"export\",\"fresh\":true}", &.{"\"rev\":1"});
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":1}", &.{"\"ok\":true"});
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":\"1\"}", &.{"\"ok\":true"});
+    fake.clearLog();
+    var changed = editor_nodes;
+    changed[4].value = "Q5";
+    fake.nodes = &changed;
+    try expectReply(&e, "{\"op\":\"snapshot\"}", &.{"\"rev\":2"});
+    const stale = [_][]const u8{
+        "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":1}",
+        "{\"op\":\"input\",\"kind\":\"click\",\"x\":5,\"y\":5,\"rev\":1}",
+        "{\"op\":\"do\",\"text\":\"click export pdf\",\"rev\":1}",
+        "{\"op\":\"batch\",\"rev\":1,\"steps\":[{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\"}]}",
+    };
+    for (stale) |req| try expectReply(&e, req, &.{ "\"code\":\"stale\"", "snapshot rev 1 is out of date (now rev 2)", "\"rev\":2" });
+    try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":1}]}", &.{ "\"code\":\"stale\"", "step 1: snapshot rev 1" });
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":\"new\"}", &.{"\"code\":\"bad_request\""});
+    try expectLog("");
+    try expectReply(&e, "{\"op\":\"batch\",\"rev\":2,\"steps\":[{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"rev\":2}]}", &.{"{\"ok\":true,\"results\""});
+    try expectLog("perform press \"Export PDF\"\n");
+    // A dropped snapshot leaves nothing to be current.
+    try exec(&e, "{\"op\":\"config\",\"mask_apps\":[\"editor\"]}");
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"click\",\"x\":5,\"y\":5,\"rev\":2}", &.{"\"code\":\"stale\""});
+    // A wrap skips 0, which means "no snapshot".
+    e.rev = std.math.maxInt(u32);
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    try testing.expectEqual(@as(u32, 1), e.rev);
+}
+
+test "partial trees never give a unique tier 1 match" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    fake.partial = true;
+    try expectReply(&e, "{\"op\":\"snapshot\"}", &.{ "\"complete\":false", "\"truncated\":false" });
+    try expectReply(&e, "{\"op\":\"find\",\"query\":\"export pdf\"}", &.{ "\"complete\":false", "\"id\":\"e2\"" });
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\"}", &.{ "\"reason\":\"needs_model\"", "read only in part" });
+    // "open X" with a partial tree goes to the model, not to an app named X.
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"open settings\"}", &.{"\"reason\":\"needs_model\""});
+    try expectLog("");
+    fake.partial = false;
+    try expectReply(&e, "{\"op\":\"snapshot\",\"max_nodes\":3}", &.{ "\"truncated\":true", "\"complete\":false" });
+    // Cut short only by the node budget: tier 1 reads the whole window once.
+    var big: [400]dom.Node = undefined;
+    big[0] = editor_nodes[0];
+    big[1] = editor_nodes[2];
+    big[1].parent = 0;
+    for (big[2..]) |*n| n.* = .{ .role = .text, .name = "row", .parent = 0, .depth = 1 };
+    fake.nodes = &big;
+    const before = fake.captures;
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\"}", &.{"Pressed Export PDF"});
+    try testing.expectEqual(before + 2, fake.captures);
+    try testing.expectEqual(@as(u32, full_read_ms), fake.last_deadline_ms);
+    try expectLog("perform press \"Export PDF\"\n");
+    fake.partial = true;
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\"}", &.{"read only in part"});
+    try expectLog("");
+    // Nodes a cut-short read missed are not reported as removed.
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    fake.nodes = &editor_nodes;
+    try expectReply(&e, "{\"op\":\"snapshot\",\"diff\":true}", &.{ "\"diff\":false", "\"text\":\"APP:" });
+    fake.partial = false;
+    try expectReply(&e, "{\"op\":\"snapshot\",\"diff\":true}", &.{"\"diff\":true"});
+}
+
+test "delivery and set_value readback" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\"}", &.{"\"via\":\"element\",\"delivery\":\"delivered\"}"});
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"live\":true}", &.{"\"via\":\"input\",\"delivery\":\"unverified\"}"});
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"Q4 Final\"}", &.{"\"delivery\":\"delivered\",\"verified\":true}"});
+    fake.readback = .{ .fixed = "Q4 F\x00" };
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"Q4 Final\"}", &.{"\"delivery\":\"unverified\",\"verified\":false,\"observed\":\"Q4 F"});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"set title to Q4 Final\"}", &.{ "\"delivery\":\"unverified\"", "Set Title, but it reads Q4 F" });
+    // A password field is never read back.
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e5\",\"action\":\"set_value\",\"value\":\"secret\"}", &.{"\"delivery\":\"delivered\"}"});
+    fake.readback = .none;
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"x\"}", &.{"\"delivery\":\"delivered\"}"});
+    fake.action_errors.set(.press, error.ActionFailed);
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e5\",\"action\":\"press\"}", &.{ "\"code\":\"action_failed\"", "\"delivery\":\"not_delivered\"" });
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\"}", &.{"\"delivery\":\"unverified\""});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"press enter\"}", &.{"\"delivery\":\"unverified\""});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"open Safari\"}", &.{"\"delivery\":\"delivered\""});
+    try expectReply(&e, "{\"op\":\"find\",\"query\":\"zzz\",\"limit\":\"x\"}", &.{"\"error\":\"limit must be a number\"}"});
+}
+
+fn pressStop() void {
+    halted.store(true, .release);
+}
+
+test "halt stops everything that acts until resume" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    try expectReply(&e, "{\"op\":\"halt\"}", &.{"{\"ok\":true,\"halted\":true}"});
+    const blocked = [_][]const u8{
+        "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\"}",
+        "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\"}",
+        "{\"op\":\"do\",\"text\":\"open Safari\"}",
+        "{\"op\":\"batch\",\"steps\":[{\"op\":\"find\",\"query\":\"x\"}]}",
+    };
+    for (blocked) |req| try expectReply(&e, req, &.{ "\"code\":\"halted\"", "emergency stop" });
+    try expectReply(&e, "{\"op\":\"probe\"}", &.{"\"halted\":true"});
+    try expectReply(&e, "{\"op\":\"snapshot\"}", &.{"\"ok\":true"});
+    try expectReply(&e, "{\"op\":\"find\",\"query\":\"export\"}", &.{"\"ok\":true"});
+    try expectLog("");
+    try expectReply(&e, "{\"op\":\"resume\"}", &.{"{\"ok\":true,\"halted\":false}"});
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\"}", &.{"\"ok\":true"});
+    try expectLog("perform press \"Export PDF\"\n");
+    // Stopped half-way through a batch: later steps fail fast, even with
+    // continue_on_error.
+    fake.on_perform = &pressStop;
+    try expectReply(&e,
+        \\{"op":"batch","continue_on_error":true,"steps":[{"op":"act","id":"e2","action":"press"},{"op":"input","kind":"text","text":"x"},{"op":"act","id":"e4","action":"focus"}]}
+    , &.{ "\"ok\":false", "\"code\":\"halted\"", "step 2: stopped", "\"delivery\":\"delivered\"}", "\"code\":\"halted\"" });
+    try expectLog("perform press \"Export PDF\"\n");
+    {
+        const out = try call(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"find\",\"query\":\"x\"}]}");
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "focus") == null);
+    }
+    // The stop is what the batch reports, also after an earlier failure.
+    try exec(&e, "{\"op\":\"resume\"}");
+    fake.action_errors.set(.set_value, error.ActionFailed);
+    try expectReply(&e,
+        \\{"op":"batch","continue_on_error":true,"steps":[{"op":"act","id":"e4","action":"set_value","value":"x","ghost":true},{"op":"act","id":"e2","action":"press"},{"op":"act","id":"e4","action":"focus"}]}
+    , &.{ "\"code\":\"halted\"", "step 3: stopped" });
+    fake.action_errors = .initFill(null);
+    fake.clearLog();
+    // And between the synthetic events of a fallback.
+    try exec(&e, "{\"op\":\"resume\"}");
+    fake.action_errors.set(.set_value, error.ActionFailed);
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"x\"}", &.{ "\"code\":\"halted\"", "\"delivery\":\"not_delivered\"" });
+    try expectLog("perform focus \"Title\"\n");
+    // Pressed while `do` or `input` reads the window: nothing is sent.
+    try exec(&e, "{\"op\":\"resume\"}");
+    fake.action_errors = .initFill(null);
+    fake.on_perform = null;
+    fake.on_capture = &pressStop;
+    const during = [_][]const u8{
+        "{\"op\":\"do\",\"text\":\"click export pdf\"}",
+        "{\"op\":\"do\",\"text\":\"open Safari\"}",
+        // Without a snapshot, scrolling and input read the screen size first.
+        "{\"op\":\"config\",\"mask_apps\":[\"editor\"]}",
+        "{\"op\":\"do\",\"text\":\"scroll down\"}",
+        "{\"op\":\"input\",\"kind\":\"click\",\"x\":5,\"y\":5}",
+    };
+    for (during) |req| {
+        try exec(&e, "{\"op\":\"resume\"}");
+        if (std.mem.indexOf(u8, req, "config") != null) {
+            try exec(&e, req);
+            continue;
+        }
+        try expectReply(&e, req, &.{ "\"code\":\"halted\"", "\"delivery\":\"not_delivered\"" });
+    }
+    try expectLog("");
+    fake.on_capture = null;
+    // The batch ops list keeps them out of a model's plan.
+    try exec(&e, "{\"op\":\"resume\"}");
+    try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"resume\"}]}", &.{"not allowed in a batch"});
+}
+
+test "observe: the diff in the act reply" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    var changed = editor_nodes;
+    changed[3].name = "Sent";
+    fake.nodes = &changed;
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"observe\":true}", &.{ "\"delivery\":\"delivered\",\"rev\":2,\"complete\":true,\"diff\":\"DIFF since previous: +1 -1 ~0", "+[e8] button \\\"Sent\\\"" });
+    // The new snapshot is current and was shown: the next diff is empty.
+    try expectReply(&e, "{\"op\":\"snapshot\",\"diff\":true}", &.{ "\"rev\":2", "+0 -0 ~0" });
+    fake.window = "Other";
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e8\",\"action\":\"press\",\"observe\":true,\"confirm\":true}", &.{"\"diff\":\"APP: Editor — \\\"Other\\\""});
+    fake.capture_error = error.PermissionDenied;
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\",\"observe\":true}", &.{"\"delivery\":\"delivered\"}"});
+    // A big window is read again with the budget it was read with.
+    fake.capture_error = null;
+    var big: [400]dom.Node = undefined;
+    for (&big, 0..) |*n, i| n.* = if (i == 0) editor_nodes[0] else .{ .role = .button, .name = "row", .parent = 0, .depth = 1, .actions = .{ .press = true } };
+    fake.nodes = &big;
+    for ([_][]const u8{ "2000", "350" }) |max| {
+        const req = try std.fmt.allocPrint(testing.allocator, "{{\"op\":\"snapshot\",\"max_nodes\":{s}}}", .{max});
+        defer testing.allocator.free(req);
+        try exec(&e, req);
+        const act = try std.fmt.allocPrint(testing.allocator, "{{\"op\":\"act\",\"id\":{d},\"action\":\"focus\",\"observe\":true}}", .{e.snap.?.nodes.items[1].id});
+        defer testing.allocator.free(act);
+        try expectReply(&e, act, &.{"+0 -0 ~0"});
+    }
 }

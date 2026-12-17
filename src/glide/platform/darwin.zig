@@ -26,6 +26,11 @@ const tables = @import("darwin_tables.zig");
 
 pub const name = "ax+cgevent";
 
+/// Every event `input` posts carries this in kCGEventSourceUserData ("VOUY"),
+/// so a listen-only event tap can tell Vouy's events from the user's. The
+/// same value is `dwExtraInfo` on Windows; XTest events cannot carry one.
+pub const input_tag: i64 = 0x564F5559;
+
 const Error = backend.Error;
 
 /// Any CoreFoundation object: CFTypeRef, CFStringRef, AXUIElementRef, CGEventRef.
@@ -67,6 +72,8 @@ const kCGMouseEventClickState: u32 = 1;
 const kCGScrollEventUnitLine: u32 = 1;
 const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
 const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
+const kCGEventSourceStateHIDSystemState: i32 = 1;
+const kCGEventSourceUserData: u32 = 42;
 
 /// Reads give up after this long; a hung app costs at most a few of them.
 const timeout_read: f32 = 0.25;
@@ -74,6 +81,10 @@ const timeout_read: f32 = 0.25;
 const timeout_act: f32 = 1.0;
 /// Read timeouts tolerated in one snapshot before the walk stops.
 const max_timeouts = 3;
+/// Wall-clock budget of one capture when the request names none. Longer than
+/// on Linux and Windows, which get most of the tree in one call: here every
+/// element is its own round trip.
+var default_deadline_ms: u64 = 1000;
 /// UTF-16 units per text event; CGEventKeyboardSetUnicodeString keeps only 20.
 const max_units = 20;
 
@@ -150,6 +161,11 @@ const Cg = struct {
     kCGWindowLayer: *const Ref,
     /// macOS 10.15+; older systems fall back to the Accessibility check.
     CGPreflightPostEventAccess: ?*const fn () callconv(.c) bool,
+    /// macOS 10.15+. On macOS 26 an app without Screen Recording can get
+    /// only the menu bar and app wrappers from AXChildren.
+    CGPreflightScreenCaptureAccess: ?*const fn () callconv(.c) bool,
+    CGEventSourceCreate: *const fn (i32) callconv(.c) ?Ref,
+    CGEventSourceSetLocalEventsSuppressionInterval: ?*const fn (Ref, f64) callconv(.c) void,
 };
 
 /// AX attribute and action names, created as CFStrings once.
@@ -201,6 +217,8 @@ const Lib = struct {
     fetch: Ref,
     fetch_lite: Ref,
     system: Ref,
+    /// Source of every posted event, so they carry `input_tag`.
+    source: ?Ref,
     t_string: CFTypeID,
     t_number: CFTypeID,
     t_bool: CFTypeID,
@@ -251,6 +269,10 @@ fn load() ?Lib {
     l.system = l.ax.AXUIElementCreateSystemWide() orelse return null;
     // On the system-wide element the timeout applies to every element this process reads.
     _ = l.ax.AXUIElementSetMessagingTimeout(l.system, timeout_read);
+    l.source = l.cg.CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    // The user's own mouse and keys must keep working while Vouy types: they
+    // are how the app sees the user take over.
+    if (l.source) |src| if (l.cg.CGEventSourceSetLocalEventsSuppressionInterval) |f| f(src, 0);
     l.t_string = l.cf.CFStringGetTypeID();
     l.t_number = l.cf.CFNumberGetTypeID();
     l.t_bool = l.cf.CFBooleanGetTypeID();
@@ -280,7 +302,10 @@ pub fn probe() backend.Probe {
     const l = lib() catch return .{ .reason = "ApplicationServices or CoreGraphics could not be loaded" };
     const post = canPost(l);
     if (l.ax.AXIsProcessTrusted() == 0) return .{ .input = post, .reason = grant };
-    return .{ .tree = true, .actions = true, .input = post, .reason = if (post) "" else grant };
+    const screen = if (l.cg.CGPreflightScreenCaptureAccess) |f| f() else true;
+    return .{ .tree = true, .actions = true, .input = post, .reason = if (!post)
+        grant
+    else if (!screen) "grant Screen Recording for full window contents (System Settings → Privacy & Security)" else "" };
 }
 
 fn canPost(l: *const Lib) bool {
@@ -427,20 +452,50 @@ fn captureWith(l: *const Lib, b: *dom.Builder, opts: backend.CaptureOptions) Err
         .desktop = all,
         .clip = all,
         .max_visits = b.max_nodes * 6 + 200,
+        .deadline = nowNs() +| deadlineMs(opts) *| std.time.ns_per_ms,
     };
+    defer {
+        // A read that timed out dropped that element's subtree.
+        if (w.timeouts > 0) markPartial(snap);
+        // The read budget grows with `max_nodes`: report it as the node
+        // budget, so the engine may read again with more.
+        if (w.visits > w.max_visits) b.max_nodes = snap.nodes.items.len;
+    }
     w.menus(app, win) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Full, error.Stop => return,
+        error.Full, error.Stop => return markPartial(snap),
     };
     const first = snap.nodes.items.len;
     w.visit(win orelse return, null, 0, 0, false, false) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Full, error.Stop => {},
+        error.Full, error.Stop => markPartial(snap),
     };
     // The window's title was read with its other attributes.
     if (snap.nodes.items.len > first and snap.nodes.items[first].role != .group) {
         snap.window = snap.nodes.items[first].name;
     }
+}
+
+/// The capture's wall-clock budget: `deadline_ms` when the request has one.
+fn deadlineMs(opts: backend.CaptureOptions) u64 {
+    if (@hasField(backend.CaptureOptions, "deadline_ms")) {
+        const v = opts.deadline_ms;
+        const n: u64 = if (@typeInfo(@TypeOf(v)) == .optional) v orelse 0 else v;
+        if (n > 0) return n;
+    }
+    return default_deadline_ms;
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
+}
+
+/// A walk cut short by its deadline or budget: the tree may lack elements,
+/// so no match in it can be called unique.
+fn markPartial(s: *dom.Snapshot) void {
+    if (@hasField(dom.Snapshot, "complete")) s.complete = false;
 }
 
 const Target = struct { el: Ref, name: []const u8 = "" };
@@ -551,6 +606,8 @@ const Walker = struct {
     /// not spend the node budget, so this bounds the round trips instead.
     visits: usize = 0,
     max_visits: usize,
+    /// Monotonic time (ns) at which the walk stops.
+    deadline: u64,
 
     const WalkError = error{ OutOfMemory, Full, Stop };
 
@@ -579,7 +636,7 @@ const Walker = struct {
     fn visit(w: *Walker, el: Ref, parent: ?u32, depth: u8, level: u8, in_web_above: bool, big: bool) WalkError!void {
         const l = w.l;
         w.visits += 1;
-        if (w.visits > w.max_visits) return error.Stop;
+        if (w.visits > w.max_visits or nowNs() > w.deadline) return error.Stop;
         var out: ?Ref = null;
         const err = l.ax.AXUIElementCopyMultipleAttributeValues(el, if (big) l.fetch_lite else l.fetch, 0, &out);
         if (err == kAXErrorCannotComplete) {
@@ -895,6 +952,17 @@ fn activate(l: *const Lib, el: Ref) void {
     _ = l.ax.AXUIElementSetAttributeValue(app, l.nm(.AXFrontmost), l.cf.kCFBooleanTrue.*);
 }
 
+/// The element's AXValue as text, to check a `set_value`; null when it has
+/// none.
+pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {
+    const l = lib() catch return null;
+    if (handle == 0) return null;
+    const v = copy(l, @ptrFromInt(handle), .AXValue) orelse return null;
+    defer l.release(v);
+    if (!l.is(v, l.t_string) and !l.is(v, l.t_number)) return null;
+    return valueText(l, v, buf);
+}
+
 pub fn releaseHandle(handle: usize) void {
     if (handle == 0) return;
     switch (state) {
@@ -944,15 +1012,21 @@ pub fn input(ev: backend.InputEvent) Error!void {
     }
 }
 
+/// Tags an event as Vouy's and posts it to the HID tap.
+fn postTagged(l: *const Lib, e: Ref) void {
+    l.cg.CGEventSetIntegerValueField(e, kCGEventSourceUserData, input_tag);
+    l.cg.CGEventPost(kCGHIDEventTap, e);
+}
+
 fn point(x: i32, y: i32) CGPoint {
     return .{ .x = @floatFromInt(x), .y = @floatFromInt(y) };
 }
 
 fn mouse(l: *const Lib, kind: u32, x: i32, y: i32, button: u32, clicks: u8) Error!void {
-    const e = l.cg.CGEventCreateMouseEvent(null, kind, point(x, y), button) orelse return error.ActionFailed;
+    const e = l.cg.CGEventCreateMouseEvent(l.source, kind, point(x, y), button) orelse return error.ActionFailed;
     defer l.release(e);
     if (clicks > 0) l.cg.CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
-    l.cg.CGEventPost(kCGHIDEventTap, e);
+    postTagged(l, e);
 }
 
 /// Wheel events go to the window under the pointer, so the pointer moves
@@ -970,10 +1044,10 @@ fn scroll(l: *const Lib, x: i32, y: i32, dx: i32, dy: i32) Error!void {
         const sy = std.math.clamp(ry, -10, 10);
         rx -= sx;
         ry -= sy;
-        const e = l.cg.CGEventCreateScrollWheelEvent2(null, kCGScrollEventUnitLine, 2, @intCast(sy), @intCast(sx), 0) orelse return error.ActionFailed;
+        const e = l.cg.CGEventCreateScrollWheelEvent2(l.source, kCGScrollEventUnitLine, 2, @intCast(sy), @intCast(sx), 0) orelse return error.ActionFailed;
         defer l.release(e);
         l.cg.CGEventSetLocation(e, point(x, y));
-        l.cg.CGEventPost(kCGHIDEventTap, e);
+        postTagged(l, e);
         if (rx != 0 or ry != 0) pause(10);
     }
 }
@@ -1014,10 +1088,10 @@ fn keyCombo(l: *const Lib, key_name: []const u8, mods: backend.Modifiers) Error!
 }
 
 fn key(l: *const Lib, code: u16, down: bool, flags: u64) bool {
-    const e = l.cg.CGEventCreateKeyboardEvent(null, code, down) orelse return false;
+    const e = l.cg.CGEventCreateKeyboardEvent(l.source, code, down) orelse return false;
     defer l.release(e);
     l.cg.CGEventSetFlags(e, flags);
-    l.cg.CGEventPost(kCGHIDEventTap, e);
+    postTagged(l, e);
     return true;
 }
 
@@ -1059,11 +1133,11 @@ fn typeText(l: *const Lib, s: []const u8) Error!void {
 fn sendText(l: *const Lib, units: []const u16) Error!void {
     if (units.len == 0) return;
     for ([_]bool{ true, false }) |down| {
-        const e = l.cg.CGEventCreateKeyboardEvent(null, 0, down) orelse return error.ActionFailed;
+        const e = l.cg.CGEventCreateKeyboardEvent(l.source, 0, down) orelse return error.ActionFailed;
         defer l.release(e);
         l.cg.CGEventSetFlags(e, 0);
         l.cg.CGEventKeyboardSetUnicodeString(e, @intCast(units.len), units.ptr);
-        l.cg.CGEventPost(kCGHIDEventTap, e);
+        postTagged(l, e);
     }
     pause(2);
 }
@@ -1379,6 +1453,7 @@ const Fake = struct {
         l.fetch_lite = array(lite);
         l.fetch = array(full);
         l.system = elem(&system);
+        l.source = null;
         l.t_string = @backingInt(Kind.string);
         l.t_number = @backingInt(Kind.number);
         l.t_bool = @backingInt(Kind.boolean);

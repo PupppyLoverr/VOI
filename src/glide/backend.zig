@@ -25,6 +25,15 @@
 //! do_action), which works on background windows and never moves the pointer
 //! ("ghost" mode). `input` posts synthetic pointer and keyboard events
 //! ("live" mode) for apps whose elements cannot be driven directly.
+//!
+//! A walk that stops early (`opts.deadline_ms` or its own deadline, a hung
+//! app) sets `b.snap.complete = false`. Optional, found with `@hasDecl`:
+//!
+//! ```zig
+//! // Re-reads an element's current value into `buf` (cut to fit), or null
+//! // when it cannot be read. Used to verify `set_value`.
+//! pub fn readValue(handle: usize, buf: []u8) ?[]const u8;
+//! ```
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -87,6 +96,9 @@ pub const CaptureOptions = struct {
     visible_only: bool = true,
     /// Capture this app (by name, case-insensitive substring) instead of the focused one.
     app: []const u8 = "",
+    /// Wall-clock budget for the walk in milliseconds; 0 means the backend's
+    /// own default. A walk cut short sets `complete = false` on the snapshot.
+    deadline_ms: u32 = 0,
 };
 
 pub const Probe = struct {

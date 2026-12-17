@@ -22,6 +22,14 @@ const dbus = @import("linux_dbus.zig");
 
 pub const name = "atspi+xtest";
 
+/// The tag macOS and Windows put on every injected event ("VOUY"). XTest
+/// events carry no user data and reach clients as real input, so on X11
+/// Vouy's own events cannot be told from the user's.
+pub const input_tag: u32 = 0x564F5559;
+
+/// Wall-clock budget of one capture when the request names none.
+var default_deadline_ms: u64 = 250;
+
 const Acc = at.Acc;
 const Fns = at.Fns;
 const S = at.State;
@@ -266,7 +274,24 @@ fn remember(f: *const Fns, t: Target) Target {
     return t;
 }
 
+/// The capture's wall-clock budget: `deadline_ms` when the request has one.
+fn deadlineMs(opts: backend.CaptureOptions) u64 {
+    if (@hasField(backend.CaptureOptions, "deadline_ms")) {
+        const v = opts.deadline_ms;
+        const n: u64 = if (@typeInfo(@TypeOf(v)) == .optional) v orelse 0 else v;
+        if (n > 0) return n;
+    }
+    return default_deadline_ms;
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
+}
+
 pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void {
+    const deadline = nowNs() +| deadlineMs(opts) *| std.time.ns_per_ms;
     const f = try atspi();
     const t = try findTarget(f, opts.app);
     defer t.release(f);
@@ -283,7 +308,8 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
     // The registry's desktop size is a placeholder on some systems; X knows.
     s.screen = x11.screenSize() orelse extents(f, desktop.?);
 
-    var w: Walker = .{ .f = f, .b = b, .opts = opts, .clip = extents(f, t.window), .budget = opts.max_nodes *| 4 +| 64 };
+    var w: Walker = .{ .f = f, .b = b, .opts = opts, .clip = extents(f, t.window), .budget = opts.max_nodes *| 4 +| 64, .deadline = deadline };
+    defer w.mark();
     if (!intersects(w.clip, s.screen)) w.clip = s.screen;
     var bulk = w.startBulk(t.app);
     defer if (bulk) |*items| items.deinit();
@@ -346,6 +372,9 @@ const Walker = struct {
     clip: dom.Rect,
     /// Objects left to visit, kept or not, so huge lists stay bounded.
     budget: usize,
+    /// Monotonic time (ns) at which the walk stops, and whether it did.
+    deadline: u64,
+    cut: bool = false,
     /// The app's GetItems reply, when it answered, and its connection.
     items: ?*dbus.Items = null,
     conn: *anyopaque = undefined,
@@ -436,10 +465,12 @@ const Walker = struct {
             }
             return;
         };
+        try w.inTime();
         const n = childCount(w.f, obj);
         if (try w.fetchKids(obj, n, parent, depth)) return;
         var i: c_int = 0;
         while (i < n) : (i += 1) {
+            try w.inTime();
             try w.spend();
             const c = child(w.f, obj, i) orelse continue;
             try w.visit(c, w.item(c), parent, depth);
@@ -464,6 +495,7 @@ const Walker = struct {
         var scan: usize = max_hidden_scan;
         while (first < total) {
             const len = @min(total - first, chunk);
+            if (first > 0) try w.inTime();
             const kids = dbus.fetchChildren(items, w.conn, w.bus_name, path, first, len, clip) orelse
                 return first > 0;
             var wants: [chunk]dbus.Want = undefined;
@@ -514,8 +546,29 @@ const Walker = struct {
     const max_hidden_scan = 1024;
 
     fn spend(w: *Walker) Error!void {
-        if (w.budget == 0) return error.Full;
+        if (w.budget == 0) return w.stop();
         w.budget -= 1;
+    }
+
+    /// Stops the walk before another call to the app once the deadline has
+    /// passed. Items already in the bulk cache cost no call, so they are
+    /// walked whatever the time: the deadline bounds the round trips.
+    fn inTime(w: *Walker) Error!void {
+        if (nowNs() > w.deadline) return w.stop();
+    }
+
+    fn stop(w: *Walker) Error {
+        w.cut = true;
+        return error.Full;
+    }
+
+    /// Marks a walk the deadline or the budget cut short as incomplete. The
+    /// budget grows with `max_nodes`, so running out of it also reports a
+    /// full node budget (`truncated`), and the engine may read again with more.
+    fn mark(w: *const Walker) void {
+        if (!w.cut) return;
+        w.b.snap.complete = false;
+        if (w.budget == 0) w.b.max_nodes = w.b.snap.nodes.items.len;
     }
 
     /// The app's shown popup top-levels other than `window`, each a root.
@@ -773,6 +826,33 @@ fn select(f: *const Fns, obj: *Acc) backend.Error!void {
     try doAction(f, obj, &.{.press}, false);
 }
 
+/// The element's current text or number, read the way `setValue` writes
+/// it, to check a `set_value`; null when it has neither.
+pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {
+    const f = atspi() catch return null;
+    if (handle == 0) return null;
+    const obj: *Acc = @ptrFromInt(handle);
+    var err: at.Err = null;
+    const role = roleOf(f, obj) orelse return null;
+    // Never read what a password field holds, whatever the caller checked.
+    if (role == .password_text) return null;
+    const value = f.has(f.atspi_accessible_get_value_iface, obj);
+    const text = f.has(f.atspi_accessible_get_text_iface, obj);
+    if (value and (role.ranged() or !text)) {
+        const v = f.atspi_value_get_current_value(obj, &err);
+        return if (f.failed(&err)) null else formatNumber(buf, v);
+    }
+    if (!text) return null;
+    var own: at.Owned = .{};
+    defer own.free(f);
+    const raw = f.atspi_text_get_text(obj, 0, @intCast(@min(buf.len, 1 << 20)), &err);
+    own.put(raw);
+    if (f.failed(&err)) return null;
+    const cut = dom.truncateUtf8(if (raw) |r| std.mem.span(r) else "", buf.len);
+    @memcpy(buf[0..cut.len], cut);
+    return buf[0..cut.len];
+}
+
 pub fn input(ev: backend.InputEvent) backend.Error!void {
     return x11.input(ev);
 }
@@ -796,6 +876,35 @@ test {
     _ = x11;
     _ = launch;
     _ = dbus;
+}
+
+test "the walk stops at its deadline or budget and is marked cut" {
+    var snap = dom.Snapshot.init(std.testing.allocator);
+    defer snap.deinit();
+    var b: dom.Builder = .{ .snap = &snap, .max_nodes = 10 };
+    _ = try b.add(.{ .role = .button, .name = "OK" });
+    var w: Walker = .{ .f = undefined, .b = &b, .opts = .{}, .clip = .{}, .budget = 1, .deadline = std.math.maxInt(u64) };
+    try w.inTime();
+    try w.spend();
+    w.mark();
+    try std.testing.expect(!w.cut and snap.complete and !b.full());
+    try std.testing.expectError(error.Full, w.spend());
+    try std.testing.expect(w.cut);
+    // Out of budget: incomplete, and reported as a full node budget.
+    w.mark();
+    try std.testing.expect(!snap.complete and b.full());
+    // Out of time: incomplete only; more nodes would not help.
+    b.max_nodes = 10;
+    snap.complete = true;
+    w.cut = false;
+    w.budget = 5;
+    w.deadline = 0;
+    try std.testing.expectError(error.Full, w.inTime());
+    try std.testing.expect(w.cut);
+    w.mark();
+    try std.testing.expect(!snap.complete and !b.full());
+    try std.testing.expectEqual(@as(u64, 250), deadlineMs(.{}));
+    if (@hasField(backend.CaptureOptions, "deadline_ms")) try std.testing.expectEqual(@as(u64, 40), deadlineMs(.{ .deadline_ms = 40 }));
 }
 
 test "formatNumber and parseNumber" {
@@ -901,11 +1010,15 @@ test "live: gtk3-widget-factory over AT-SPI and XTest" {
     try perform(entry.handle, .set_value, "glide 123");
     std.debug.print("perform set_value: {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
     try t.expect(try Live.waitValue(io, entry, "glide 123"));
+    var rb: [64]u8 = undefined;
+    try t.expectEqualStrings("glide 123", readValue(entry.handle, &rb) orelse "(none)");
+    try t.expectEqualStrings("glide", readValue(entry.handle, rb[0..5]) orelse "(none)");
 
     // Slider through the Value interface.
     if (s.find(.slider, "", true)) |slider| {
         try perform(slider.handle, .set_value, "75");
         try t.expect(try Live.waitValue(io, slider, "75"));
+        try t.expectEqualStrings("75", readValue(slider.handle, &rb) orelse "(none)");
     }
 
     // Selection: pick the second tab of the first notebook, then the first.
@@ -930,6 +1043,24 @@ test "live: gtk3-widget-factory over AT-SPI and XTest" {
     var after = try Live.capture(io);
     try t.expectEqual(s.snap.nodes.items.len, after.snap.nodes.items.len);
     after.deinit();
+
+    // A capture that runs out of time keeps what it read, marked incomplete.
+    // The deadline bounds calls to the app, so it shows on the per-element
+    // walk; the bulk cache is walked whole.
+    if (@hasField(backend.CaptureOptions, "deadline_ms") and @hasField(dom.Snapshot, "complete")) {
+        use_bulk = false;
+        defer use_bulk = true;
+        var snap = dom.Snapshot.init(t.allocator);
+        defer {
+            for (snap.nodes.items) |n| releaseHandle(n.handle);
+            snap.deinit();
+        }
+        var b: dom.Builder = .{ .snap = &snap, .max_nodes = 2000 };
+        try backendCapture(&b, .{ .app = "widget", .max_nodes = 2000, .deadline_ms = 1 });
+        std.debug.print("capture with a 1 ms deadline: {d} nodes, complete={}\n", .{ snap.nodes.items.len, snap.complete });
+        try t.expect(!snap.complete and snap.nodes.items.len < s.snap.nodes.items.len);
+        try t.expect(s.snap.complete);
+    }
 
     // Launching: a command on PATH spawns detached; an unknown app is NotFound.
     try openApp("true");

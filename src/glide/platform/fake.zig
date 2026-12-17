@@ -34,6 +34,20 @@ pub var input_error: ?backend.Error = null;
 pub var open_error: ?backend.Error = null;
 /// When set, `perform` on a handle from an earlier capture returns `NotFound`.
 pub var stale_old_handles: bool = false;
+/// When set, `capture` reports a walk cut short (`complete = false`).
+pub var partial: bool = false;
+/// Called after each successful `perform`, e.g. to press a stop button
+/// half-way through a batch.
+pub var on_perform: ?*const fn () void = null;
+/// Called at the end of each successful `capture` (a stop pressed while a
+/// slow window is read).
+pub var on_capture: ?*const fn () void = null;
+/// The `deadline_ms` of the last capture.
+pub var last_deadline_ms: u32 = 0;
+/// What `readValue` returns: the last value set (`echo`), nothing, or this.
+pub var readback: union(enum) { echo, none, fixed: []const u8 } = .echo;
+var last_set: [256]u8 = undefined;
+var last_set_len: usize = 0;
 
 pub var captures: usize = 0;
 pub var retained: usize = 0;
@@ -54,6 +68,11 @@ pub fn reset() void {
     input_error = null;
     open_error = null;
     stale_old_handles = false;
+    partial = false;
+    on_perform = null;
+    on_capture = null;
+    readback = .echo;
+    last_set_len = 0;
     captures = 0;
     retained = 0;
     released = 0;
@@ -83,10 +102,12 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
     if (capture_error) |e| return e;
     if (opts.app.len > 0 and !containsIgnoreCase(app, opts.app)) return error.NotFound;
     captures += 1;
+    last_deadline_ms = opts.deadline_ms;
     b.snap.app = app;
     b.snap.window = window;
     b.snap.pid = pid;
     b.snap.screen = screen;
+    if (partial) b.snap.complete = false;
     for (nodes, 0..) |n, i| {
         var node = n;
         node.handle = captures * per_capture + i + 1;
@@ -96,6 +117,7 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
         };
         retained += 1;
     }
+    if (on_capture) |f| f();
 }
 
 pub fn perform(handle: usize, action: backend.Action, value: []const u8) backend.Error!void {
@@ -105,11 +127,16 @@ pub fn perform(handle: usize, action: backend.Action, value: []const u8) backend
     if (stale_old_handles and gen != captures) return error.NotFound;
     if (action_errors.get(action)) |e| return e;
     const label = if (index < nodes.len) nodes[index].name else "?";
+    if (action == .set_value) {
+        last_set_len = @min(value.len, last_set.len);
+        @memcpy(last_set[0..last_set_len], value[0..last_set_len]);
+    }
     if (value.len > 0) {
         record("perform {t} \"{s}\" = \"{s}\"", .{ action, label, value });
     } else {
         record("perform {t} \"{s}\"", .{ action, label });
     }
+    if (on_perform) |f| f();
 }
 
 pub fn input(ev: backend.InputEvent) backend.Error!void {
@@ -128,6 +155,18 @@ pub fn input(ev: backend.InputEvent) backend.Error!void {
         }),
         .text => |t| record("input text \"{s}\"", .{t}),
     }
+}
+
+pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {
+    if (handle == 0) return null;
+    const v = switch (readback) {
+        .echo => last_set[0..last_set_len],
+        .none => return null,
+        .fixed => |f| f,
+    };
+    const n = @min(v.len, buf.len);
+    @memcpy(buf[0..n], v[0..n]);
+    return buf[0..n];
 }
 
 pub fn releaseHandle(handle: usize) void {

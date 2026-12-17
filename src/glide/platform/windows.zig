@@ -31,6 +31,14 @@ const Error = backend.Error;
 
 pub const name = "uia+sendinput";
 
+/// `dwExtraInfo` of every INPUT this backend sends ("VOUY"), so a low-level
+/// hook can tell Vouy's input from the user's. The same value tags macOS
+/// events; XTest events cannot carry one.
+pub const input_tag: usize = 0x564F5559;
+
+/// Wall-clock budget of one capture when the request names none.
+var default_deadline_ms: u64 = 250;
+
 var automation: ?*w.Automation = null;
 /// The whole subtree, for snapshots.
 var deep_request: ?*w.CacheRequest = null;
@@ -81,12 +89,16 @@ fn uia() Error!Uia {
     const a: *w.Automation = @ptrCast(@alignCast(obj orelse return error.Unsupported));
     errdefer w.release(a);
     // Ghost mode: pattern calls must not pull the target window to the front.
-    // A cross-process call gives up after 5 s instead of UIA's default 20 s.
+    // A hung app costs a connection 1.5 s and a call 1 s instead of UIA's
+    // default 2 s and 20 s. A window too big to cache in one call is then
+    // read level by level (see `capture`); an action that times out was
+    // still delivered (see `done`).
     var a2: ?*anyopaque = null;
     if (a.vt.unk.QueryInterface(a, &w.IID_IUIAutomation2, &a2) >= 0) if (a2) |p| {
         defer releaseUnknown(p);
         _ = w.slot(w.FnI32, p, w.automation2_put_auto_set_focus)(p, 0);
-        _ = w.slot(w.FnI32, p, w.automation2_put_transaction_timeout)(p, 5000);
+        _ = w.slot(w.FnI32, p, w.automation2_put_connection_timeout)(p, 1500);
+        _ = w.slot(w.FnI32, p, w.automation2_put_transaction_timeout)(p, 1000);
     };
 
     var cond: ?*w.Condition = null;
@@ -151,8 +163,15 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) Error!void {
     const dpi = dpiAware();
     defer dpiRestore(dpi);
     const hwnd = (if (opts.app.len > 0) findWindow(opts.app) else w.api.GetForegroundWindow()) orelse return error.NotFound;
-    const req = if (opts.max_nodes <= shallow_max_nodes) u.shallow else u.deep;
-    const root = try elementOf(u.a, hwnd, req);
+    if (hung(hwnd)) return error.ActionFailed;
+    var req = if (opts.max_nodes <= shallow_max_nodes) u.shallow else u.deep;
+    const root = elementOf(u.a, hwnd, req) catch |e| blk: {
+        // A tree too big to cache within the transaction timeout is read
+        // level by level instead, within the deadline.
+        if (req == u.shallow or e != error.ActionFailed or hung(hwnd)) return e;
+        req = u.shallow;
+        break :blk try elementOf(u.a, hwnd, req);
+    };
     defer w.release(root);
 
     const snap = b.snap;
@@ -169,10 +188,19 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) Error!void {
     snap.app = try arena.dupe(u8, if (exe.len == 0 or std.ascii.eqlIgnoreCase(exe, "ApplicationFrameHost")) title else exe);
     snap.screen = monitorOf(hwnd);
 
-    var walker: Walker = .{ .b = b, .opts = opts };
+    var freq: i64 = 0;
+    _ = w.QueryPerformanceFrequency(&freq);
+    const budget: i64 = @intCast(@min(deadlineMs(opts), 600_000));
+    var walker: Walker = .{ .b = b, .opts = opts, .deadline = ticks() +| @divTrunc(budget * freq, 1000) };
+    defer if (walker.cut) {
+        snap.complete = false;
+        // The lazy read budget grows with `max_nodes`: running out of it
+        // reports a full node budget, so the engine may read again with more.
+        if (walker.lazy != null and walker.fetches == 0) b.max_nodes = snap.nodes.items.len;
+    };
     if (req == u.shallow) {
         walker.lazy = req;
-        walker.fetches = @intCast(2 * opts.max_nodes);
+        walker.fetches = @intCast(@min(2 * opts.max_nodes, std.math.maxInt(u32)));
     }
     var tops: [4]w.HWND = undefined;
     const n = if (req == u.deep) popups(hwnd, pid, &tops) else 0;
@@ -180,18 +208,50 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) Error!void {
         // Open menus first: they are what the user is busy with, and a big
         // window must not use up the node budget before them.
         for (tops[0..n]) |top| {
-            const el = elementOf(u.a, top, req) catch continue;
+            if (ticks() > walker.deadline) {
+                walker.cut = true;
+                break;
+            }
+            const el = elementOf(u.a, top, req) catch |e| {
+                // An open menu that did not answer in time is missing.
+                if (e == error.ActionFailed) walker.cut = true;
+                continue;
+            };
             defer w.release(el);
             walker.visit(el, null, 0, 0, 0) catch |err| switch (err) {
-                error.Full => break :walk,
+                error.Full => {
+                    walker.cut = true;
+                    break :walk;
+                },
                 error.OutOfMemory => return error.OutOfMemory,
             };
         }
         walker.visit(root, null, 0, 0, 0) catch |err| switch (err) {
-            error.Full => {},
+            error.Full => walker.cut = true,
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
+}
+
+/// The capture's wall-clock budget: `deadline_ms` when the request has one.
+fn deadlineMs(opts: backend.CaptureOptions) u64 {
+    if (@hasField(backend.CaptureOptions, "deadline_ms")) {
+        const v = opts.deadline_ms;
+        const n: u64 = if (@typeInfo(@TypeOf(v)) == .optional) v orelse 0 else v;
+        if (n > 0) return n;
+    }
+    return default_deadline_ms;
+}
+
+fn ticks() i64 {
+    var t: i64 = 0;
+    _ = w.QueryPerformanceCounter(&t);
+    return t;
+}
+
+fn hung(hwnd: w.HWND) bool {
+    const f = w.api.IsHungAppWindow orelse return false;
+    return f(hwnd) != 0;
 }
 
 /// The window's element with `req` cached. A provider rebuilding its tree
@@ -268,6 +328,10 @@ const Walker = struct {
     /// are fetched per element, at most `fetches` more round trips.
     lazy: ?*w.CacheRequest = null,
     fetches: u32 = 0,
+    /// QueryPerformanceCounter value after which no more round trips are made.
+    deadline: i64,
+    /// Set when the deadline or a budget left part of the tree unread.
+    cut: bool = false,
     name_buf: [512]u8 = undefined,
     value_buf: [512]u8 = undefined,
     desc_buf: [512]u8 = undefined,
@@ -314,9 +378,15 @@ const Walker = struct {
         var fetched: ?*w.Element = null;
         defer if (fetched) |f| w.release(f);
         if (raw > 0) if (wk.lazy) |req| {
-            if (wk.fetches == 0) return;
+            // Each level read lazily is a round trip: bounded by count and time.
+            if (wk.fetches == 0 or ticks() > wk.deadline) {
+                wk.cut = true;
+                return;
+            }
             wk.fetches -= 1;
-            if (el.vt.BuildUpdatedCache(el, req, &fetched) < 0) return;
+            const hr = el.vt.BuildUpdatedCache(el, req, &fetched);
+            if (hr == w.UIA_E_TIMEOUT) wk.cut = true;
+            if (hr < 0) return;
             src = fetched orelse return;
         };
         var arr_opt: ?*w.ElementArray = null;
@@ -508,6 +578,22 @@ fn findWindow(app: []const u8) ?w.HWND {
     return s.best;
 }
 
+/// ValuePattern.CurrentValue as UTF-8, to check a `set_value`; null when the
+/// element has no ValuePattern.
+pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {
+    if (handle == 0) return null;
+    sys() catch return null;
+    _ = comInit();
+    const p = (pattern(@ptrFromInt(handle), w.set_value) catch return null) orelse return null;
+    defer releaseUnknown(p);
+    var s: ?w.BSTR = null;
+    // IUIAutomationValuePattern::get_CurrentValue, the slot after SetValue.
+    if (w.slot(*const fn (w.This, *?w.BSTR) callconv(.winapi) w.HRESULT, p, w.set_value.slot + 1)(p, &s) < 0) return null;
+    defer w.api.SysFreeString(s);
+    const units = s orelse return "";
+    return tables.utf16ToUtf8(buf, units[0..w.api.SysStringLen(s)]);
+}
+
 pub fn releaseHandle(handle: usize) void {
     if (handle == 0) return;
     const el: *w.Element = @ptrFromInt(handle);
@@ -624,7 +710,9 @@ const Batch = struct {
 
     fn push(bt: *Batch, in: w.INPUT) Error!void {
         if (bt.len == bt.items.len) try bt.flush();
-        bt.items[bt.len] = in;
+        var tagged = in;
+        if (in.type == w.INPUT_MOUSE) tagged.u.mi.dwExtraInfo = input_tag else tagged.u.ki.dwExtraInfo = input_tag;
+        bt.items[bt.len] = tagged;
         bt.len += 1;
     }
 

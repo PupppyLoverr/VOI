@@ -212,9 +212,11 @@ pub const legacy_set_value = Method{ .pattern = PAT_LegacyIAccessible, .iid = &I
 /// IUIAutomationElement3::ShowContextMenu: 85 inherited slots, 6 from
 /// IUIAutomationElement2, then this one.
 pub const element3_show_context_menu: usize = 91;
-/// IUIAutomation2 (Windows 8+) adds six slots after IUIAutomation's 58:
-/// put_AutoSetFocus(BOOL) and put_TransactionTimeout(DWORD) are two of them.
+/// IUIAutomation2 (Windows 8+) adds six slots after IUIAutomation's 58: a
+/// get and a put for AutoSetFocus (BOOL), ConnectionTimeout and
+/// TransactionTimeout (DWORD milliseconds).
 pub const automation2_put_auto_set_focus: usize = 59;
+pub const automation2_put_connection_timeout: usize = 61;
 pub const automation2_put_transaction_timeout: usize = 63;
 
 // Input.
@@ -305,6 +307,8 @@ pub extern "kernel32" fn ExpandEnvironmentStringsW(src: [*:0]const u16, dst: [*]
 pub extern "kernel32" fn FindFirstFileW(pattern: [*:0]const u16, data: *WIN32_FIND_DATAW) callconv(.winapi) usize;
 pub extern "kernel32" fn FindNextFileW(find: usize, data: *WIN32_FIND_DATAW) callconv(.winapi) BOOL;
 pub extern "kernel32" fn FindClose(find: usize) callconv(.winapi) BOOL;
+pub extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) BOOL;
+pub extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) BOOL;
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
 
@@ -332,6 +336,8 @@ pub const Api = struct {
     SendInput: *const fn (u32, [*]const INPUT, i32) callconv(.winapi) u32,
     VkKeyScanW: *const fn (u16) callconv(.winapi) i16,
     MapVirtualKeyW: *const fn (u32, u32) callconv(.winapi) u32,
+    /// True when the window has not pumped messages for 5 s.
+    IsHungAppWindow: ?*const fn (HWND) callconv(.winapi) BOOL,
     /// Windows 10 1607+.
     SetThreadDpiAwarenessContext: ?*const fn (isize) callconv(.winapi) isize,
     /// dwmapi: tells cloaked windows (suspended Store apps, other desktops).

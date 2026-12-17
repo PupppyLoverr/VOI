@@ -186,6 +186,12 @@ pub const Snapshot = struct {
     /// The id the next new element gets. Carried from snapshot to snapshot so
     /// an id is never reused for a different element.
     next_id: u32 = 1,
+    /// False when the walk stopped early (a wall-clock deadline, a hung app or
+    /// the node budget), so elements may be missing and no match in it can be
+    /// called unique. Backends clear it; the engine clears it on a full budget.
+    complete: bool = true,
+    /// The node budget ran out (set by the engine).
+    truncated: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Snapshot {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -212,6 +218,26 @@ pub const Snapshot = struct {
         var n: usize = 0;
         for (s.nodes.items) |*nd| n += @intFromBool(nd.kept());
         return n;
+    }
+
+    /// A hash of everything the compact text shows (header and every kept
+    /// node's line). Equal digests mean the model would see the same text
+    /// and the same ids, so the engine's revision need not move.
+    pub fn digest(s: *const Snapshot) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(s.app);
+        h.update(&.{0});
+        h.update(s.window);
+        h.update(std.mem.asBytes(&[_]i64{ s.pid, s.screen.w, s.screen.h, @intFromBool(s.masked), @intFromBool(s.complete) }));
+        for (s.nodes.items) |*n| {
+            if (!n.kept()) continue;
+            h.update(std.mem.asBytes(&[_]i64{ n.id, n.depth, @backingInt(n.role), n.bounds.centerX(), n.bounds.centerY(), @intFromBool(n.bounds.isEmpty()), @as(u8, @bitCast(n.actions)), @as(u8, @bitCast(n.states)) }));
+            for ([_][]const u8{ n.raw_role, n.label(), if (showValue(n)) n.value else "" }) |t| {
+                h.update(t);
+                h.update(&.{0});
+            }
+        }
+        return h.final();
     }
 
     /// Makes a freshly captured snapshot ready to show: cleans the app and
@@ -338,7 +364,7 @@ pub const Builder = struct {
 
 /// Copies `s` into `a` trimmed, cut to `cap` bytes and with invalid UTF-8
 /// replaced by U+FFFD, so everything after capture is valid UTF-8.
-fn cleanText(a: std.mem.Allocator, s: []const u8, cap: usize) error{OutOfMemory}![]const u8 {
+pub fn cleanText(a: std.mem.Allocator, s: []const u8, cap: usize) error{OutOfMemory}![]const u8 {
     const t = truncateUtf8(std.mem.trim(u8, s, " \t\r\n"), cap);
     if (std.unicode.utf8ValidateSlice(t)) return a.dupe(u8, t);
     var out: std.ArrayList(u8) = .empty;
@@ -721,4 +747,24 @@ test "2000 nodes finish, render and diff in linear time" {
     const c = try writeDiff(&out.writer, gpa, &snaps[0], &snaps[1]);
     try testing.expectEqual(@as(usize, 0), c.added + c.removed);
     try testing.expect(c.changed > 200);
+}
+
+test "digest follows the text" {
+    var snaps: [4]Snapshot = undefined;
+    var digests: [4]u64 = undefined;
+    for (&snaps, &digests, 0..) |*s, *d, i| {
+        s.* = Snapshot.init(testing.allocator);
+        s.app = "Mail";
+        var b: Builder = .{ .snap = s, .max_nodes = 10 };
+        _ = try b.add(.{ .role = .textbox, .name = "To", .value = if (i == 1) "bob" else "ann", .actions = .{ .set_value = true } });
+        // A password's value is never shown, so it does not count.
+        _ = try b.add(.{ .role = .textbox, .name = "PIN", .value = if (i == 2) "1234" else "9999", .states = .{ .password = true } });
+        if (i == 3) s.complete = false;
+        try s.finish(testing.allocator, null);
+        d.* = s.digest();
+    }
+    defer for (&snaps) |*s| s.deinit();
+    try testing.expect(digests[0] != digests[1]);
+    try testing.expectEqual(digests[0], digests[2]);
+    try testing.expect(digests[0] != digests[3]);
 }
