@@ -185,10 +185,10 @@ Runs a natural-language command when tiers 0 and 1 can handle it alone. Otherwis
 {"ok":true,"done":true,"tier":1,"steps":[{"action":"press","id":"e5","via":"element"}],"delivery":"delivered","say":"Pressed Export PDF"}
 {"ok":true,"done":false,"tier":2,"reason":"needs_model"}
 {"ok":true,"done":false,"tier":2,"reason":"needs_model","detail":"5 elements match \"page 2\": e12 radio \"Page 2\", e20 tab \"page 2\", e31 tab \"page 2\", e40 tab \"page 2\", e52 tab \"page 2\"; act on one by id","rev":7}
-{"ok":false,"code":"needs_confirmation","error":"\"Send\" sends a message. Confirm to continue.","delivery":"not_delivered","kind":"send","steps":[...]}
+{"ok":false,"code":"needs_confirmation","error":"\"Send\" sends a message. Confirm to continue.","delivery":"not_delivered","kind":"send","rev":7,"steps":[...]}
 ```
 
-A reply with `"done": false` may carry a `"detail"` saying why the engine handed the command on.
+A reply with `"done": false` may carry a `"detail"` saying why the engine handed the command on. A `needs_confirmation` reply for an element or typed text carries the `rev` its step's ids come from: send it back with the confirmed step, and the step fails as `stale` if the screen changed while the user decided.
 
 Tier 0 phrases:
 

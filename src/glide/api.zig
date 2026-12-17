@@ -1195,6 +1195,10 @@ pub fn Engine(comptime P: type) type {
             } orelse return false;
             try c.failOpen(.needs_confirmation, "\"{s}\" {s}. Confirm to continue.", .{ try esc(c, what, 60), kind.describe() });
             try c.field("kind", @tagName(kind));
+            // The revision the gated step's ids come from: a resumed step
+            // that sends it back fails as `stale` once the screen changed,
+            // instead of pressing whatever holds that id by then.
+            if (self.snap != null) try c.field("rev", self.rev);
             try c.js.objectField("steps");
             try c.js.beginArray();
             try writeStep(c, step);
@@ -2694,7 +2698,7 @@ test "destructive actions need confirmation" {
     try expectLog("");
     try expectReply(&e, "{\"op\":\"act\",\"id\":\"e3\",\"action\":\"press\",\"confirm\":true}", &.{"\"ok\":true"});
     try expectLog("perform press \"Send\"\n");
-    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click send\"}", &.{"\"code\":\"needs_confirmation\""});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click send\"}", &.{ "\"code\":\"needs_confirmation\"", "\"rev\":1" });
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"click send\",\"confirm\":true}", &.{ "\"done\":true", "\"tier\":1", "Pressed Send" });
     try expectLog("perform press \"Send\"\n");
     try expectReply(&e, "{\"op\":\"input\",\"kind\":\"click\",\"x\":220,\"y\":20}", &.{"\"code\":\"needs_confirmation\""});
