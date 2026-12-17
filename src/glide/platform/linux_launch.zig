@@ -46,10 +46,17 @@ pub fn openApp(name_or_path: []const u8) backend.Error!void {
     else
         findDesktopEntry(n, &entry);
     if (desktop_file) |path| {
-        const base = std.fs.path.basename(path);
-        const id = base[0 .. base.len - ".desktop".len];
-        if (argOk(id)) if (findInPath("gtk-launch", &buf)) |p| return spawn(&.{ p, id });
-        if (findInPath("gio", &buf)) |p| return spawn(&.{ p, "launch", path });
+        const explicit = path.ptr == n.ptr;
+        if (explicit) {
+            // The spawn cannot see the launcher fail, so check the file here.
+            const z = std.fmt.bufPrintSentinel(&entry, "{s}", .{path}, 0) catch return error.NotFound;
+            if (std.c.access(z, std.c.R_OK) != 0) return error.NotFound;
+        }
+        var gbuf: [max_path]u8 = undefined;
+        var args: [3][]const u8 = undefined;
+        const cmd = desktopCommand(path, explicit, findInPath("gtk-launch", &buf), findInPath("gio", &gbuf), &args) orelse
+            return if (explicit) error.Unsupported else error.NotFound;
+        return spawn(cmd);
     }
     if (systemCommand(n)) return error.NotFound;
     if (std.mem.indexOfScalar(u8, n, '/') != null) {
@@ -61,6 +68,23 @@ pub fn openApp(name_or_path: []const u8) backend.Error!void {
     var lower: [max_path]u8 = undefined;
     if (findInPath(std.ascii.lowerString(&lower, n), &buf)) |p| return spawn(&.{p});
     return error.NotFound;
+}
+
+/// The launcher command for a desktop entry. `gtk-launch` takes only a
+/// desktop id and looks it up in the XDG data dirs, so a file given by path
+/// goes to `gio launch <path>`: by id it would not launch, or would launch
+/// another entry with the same id.
+fn desktopCommand(path: []const u8, explicit: bool, gtk_launch: ?[]const u8, gio: ?[]const u8, out: *[3][]const u8) ?[]const []const u8 {
+    const base = std.fs.path.basename(path);
+    const id = base[0 .. base.len - ".desktop".len];
+    if (!explicit and argOk(id)) if (gtk_launch) |p| {
+        out[0] = p;
+        out[1] = id;
+        return out[0..2];
+    };
+    const g = gio orelse return null;
+    out.* = .{ g, "launch", path };
+    return out[0..3];
 }
 
 /// The executable `cmd` in PATH, written to `buf`.
@@ -222,4 +246,15 @@ test "desktop entry parsing" {
     try std.testing.expect(argOk("https://example.com"));
     try std.testing.expect(systemCommand("poweroff") and systemCommand("Reboot") and systemCommand("/usr/sbin/shutdown"));
     try std.testing.expect(!systemCommand("firefox") and !systemCommand("true"));
+}
+
+test "a desktop file given by path is launched by path" {
+    var out: [3][]const u8 = undefined;
+    const by_path = desktopCommand("/home/u/Downloads/tool.desktop", true, "/usr/bin/gtk-launch", "/usr/bin/gio", &out).?;
+    try std.testing.expectEqual(@as(usize, 3), by_path.len);
+    try std.testing.expectEqualStrings("launch", by_path[1]);
+    try std.testing.expectEqualStrings("/home/u/Downloads/tool.desktop", by_path[2]);
+    try std.testing.expectEqual(@as(?[]const []const u8, null), desktopCommand("/x/tool.desktop", true, "/usr/bin/gtk-launch", null, &out));
+    const by_id = desktopCommand("/usr/share/applications/org.gnome.Calculator.desktop", false, "/usr/bin/gtk-launch", "/usr/bin/gio", &out).?;
+    try std.testing.expectEqualStrings("org.gnome.Calculator", by_id[1]);
 }

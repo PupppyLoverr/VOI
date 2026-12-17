@@ -5,6 +5,7 @@
 const std = @import("std");
 const dom = @import("../dom.zig");
 const backend = @import("../backend.zig");
+const safety = @import("../safety.zig");
 
 /// AX roles (`kAX...Role`) that map to a Desktop DOM role.
 const roles = std.StaticStringMap(dom.Role).initComptime(.{
@@ -124,6 +125,34 @@ pub fn intersect(a: dom.Rect, b: dom.Rect) ?dom.Rect {
     return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
 }
 
+/// The app name to report: the localized `display` name, unless the
+/// executable at `exe_path` is on the sensitive list and that name is not
+/// ("Schlüsselbundverwaltung" is Keychain Access in German). Then the
+/// executable name, so masking does not depend on the system language.
+pub fn maskName(display: []const u8, exe_path: []const u8) []const u8 {
+    const exe = std.fs.path.basenamePosix(exe_path);
+    if (exe.len == 0 or safety.isSensitiveApp(display, "", &.{})) return display;
+    return if (safety.isSensitiveApp(exe, "", &.{})) exe else display;
+}
+
+/// The display a window is on: the one its frame overlaps most, else `main`
+/// (no window, or a frame on no display). Input coordinates are checked
+/// against it, so a window on a second display must not get the main one.
+pub fn displayFor(frame: ?dom.Rect, displays: []const dom.Rect, main: dom.Rect) dom.Rect {
+    const f = frame orelse return main;
+    var best = main;
+    var best_area: i64 = 0;
+    for (displays) |d| {
+        const c = intersect(f, d) orelse continue;
+        const area = @as(i64, c.w) * @as(i64, c.h);
+        if (area > best_area) {
+            best = d;
+            best_area = area;
+        }
+    }
+    return best;
+}
+
 /// The smallest rectangle holding both.
 pub fn unionRect(a: dom.Rect, b: dom.Rect) dom.Rect {
     const x0 = @min(a.x, b.x);
@@ -185,6 +214,46 @@ const named = std.StaticStringMap(Key).initComptime(.{
     .{ "f18", Key{ .code = 0x4F } },                 .{ "f19", Key{ .code = 0x50 } },
     .{ "f20", Key{ .code = 0x5A } },
 });
+
+/// Layouts (`com.apple.keylayout.` ids) whose keys give the ANSI characters.
+const ansi_layouts = [_][]const u8{ "US", "ABC", "USExtended", "USInternational-PC", "Australian" };
+/// Layouts whose letters and digits sit on the ANSI keys; punctuation moves.
+const qwerty_layouts = [_][]const u8{
+    "British",       "British-PC", "Canadian",    "Irish",     "IrishExtended",
+    "Dutch",         "Spanish",    "Spanish-ISO", "Swedish",   "Swedish-Pro",
+    "Norwegian",     "Danish",     "Finnish",     "Brazilian", "Brazilian-ABNT2",
+    "Brazilian-Pro", "Portuguese", "Italian-Pro", "PolishPro",
+};
+
+/// The character key `name` (resolved by `keyFor` to `k`) stands for when the
+/// layout decides what its key code types: the character asked for, or for
+/// a named key ("minus", "Mi_nus", "plus") the ANSI character on its key.
+/// Decided by key code, so every spelling `keyFor` accepts is covered. Null
+/// for keys every layout keeps in place (enter, arrows, F-keys, space).
+pub fn shortcutChar(name: []const u8, k: Key) ?u8 {
+    if (k.code >= ansi.len or ansi[k.code] == 0 or ansi[k.code] == ' ') return null;
+    if (name.len == 1) return name[0];
+    const c = ansi[k.code];
+    if (!k.shift) return c;
+    const i = std.mem.indexOfScalar(u8, unshifted, c) orelse return std.ascii.toUpper(c);
+    return shifted[i];
+}
+
+/// Whether a Command, Control or Option shortcut on character `c`, posted
+/// with the ANSI key code, reaches that character under the keyboard layout
+/// `layout` (an input source id). Unknown layouts (AZERTY, QWERTZ, Dvorak,
+/// third-party ones) are not safe: Cmd+A would be Cmd+Q on AZERTY. When the
+/// id cannot be read at all (null), the ANSI table is used as before.
+pub fn shortcutSafe(layout: ?[]const u8, c: u8) bool {
+    const id = layout orelse return true;
+    const prefix = "com.apple.keylayout.";
+    if (!std.mem.startsWith(u8, id, prefix)) return false;
+    const name = id[prefix.len..];
+    for (ansi_layouts) |x| if (std.mem.eql(u8, x, name)) return true;
+    if (!std.ascii.isAlphanumeric(c)) return false;
+    for (qwerty_layouts) |x| if (std.mem.eql(u8, x, name)) return true;
+    return false;
+}
 
 /// Looks up a key by name (see `backend.Key`): one ASCII character, or a
 /// named key in any case, with `_`, `-` and spaces ignored ("Page_Up").
@@ -467,4 +536,57 @@ test "safeUrl passes web and mail links only" {
     try t.expect(!safeUrl("example.com"));
     try t.expect(!safeUrl(""));
     try t.expect(!safeUrl("https"));
+}
+
+test "the screen is the display the window is on" {
+    const t = std.testing;
+    const main: dom.Rect = .{ .x = 0, .y = 0, .w = 1440, .h = 900 };
+    const ext: dom.Rect = .{ .x = 1440, .y = 0, .w = 2560, .h = 1440 };
+    const both = [_]dom.Rect{ main, ext };
+    try t.expectEqual(ext, displayFor(.{ .x = 2000, .y = 100, .w = 800, .h = 600 }, &both, main));
+    // Straddling: the display with more of the window wins.
+    try t.expectEqual(ext, displayFor(.{ .x = 1300, .y = 100, .w = 800, .h = 600 }, &both, main));
+    try t.expectEqual(main, displayFor(.{ .x = 100, .y = 100, .w = 800, .h = 600 }, &both, main));
+    try t.expectEqual(main, displayFor(null, &both, main));
+    try t.expectEqual(main, displayFor(.{ .x = -5000, .y = 0, .w = 10, .h = 10 }, &both, main));
+}
+
+test "sensitive apps are named by their executable on any language" {
+    const t = std.testing;
+    const kc = "/System/Applications/Utilities/Keychain Access.app/Contents/MacOS/Keychain Access";
+    try t.expectEqualStrings("Keychain Access", maskName("Schlüsselbundverwaltung", kc));
+    try t.expectEqualStrings("Passwords", maskName("Passwörter", "/System/Applications/Passwords.app/Contents/MacOS/Passwords"));
+    try t.expect(safety.isSensitiveApp(maskName("Trousseau d’accès", kc), "", &.{}));
+    // Other apps keep their localized name; so does an unreadable path.
+    try t.expectEqualStrings("Notizen", maskName("Notizen", "/System/Applications/Notes.app/Contents/MacOS/Notes"));
+    try t.expectEqualStrings("Schlüsselbundverwaltung", maskName("Schlüsselbundverwaltung", ""));
+    try t.expectEqualStrings("1Password", maskName("1Password", "/Applications/1Password.app/Contents/MacOS/1Password"));
+}
+
+test "shortcuts are refused on layouts that move the ANSI keys" {
+    const t = std.testing;
+    try t.expect(shortcutSafe("com.apple.keylayout.US", 'a'));
+    try t.expect(shortcutSafe("com.apple.keylayout.ABC", '='));
+    try t.expect(shortcutSafe("com.apple.keylayout.British", 'z'));
+    try t.expect(shortcutSafe("com.apple.keylayout.Swedish-Pro", 'W'));
+    try t.expect(!shortcutSafe("com.apple.keylayout.British", '/'));
+    // AZERTY: the ANSI "a" key types q, so Cmd+A would quit the app.
+    try t.expect(!shortcutSafe("com.apple.keylayout.French", 'a'));
+    try t.expect(!shortcutSafe("com.apple.keylayout.German", 'z'));
+    try t.expect(!shortcutSafe("com.apple.keylayout.Dvorak", 'w'));
+    try t.expect(!shortcutSafe("org.sil.ukelele.keyboardlayout.x", 'a'));
+    try t.expect(shortcutSafe(null, 'a'));
+    try t.expectEqual(@as(?u8, 'a'), shortcutChar("a", keyFor("a").?));
+    try t.expectEqual(@as(?u8, 'A'), shortcutChar("A", keyFor("A").?));
+    try t.expectEqual(@as(?u8, '@'), shortcutChar("@", keyFor("@").?));
+    try t.expectEqual(@as(?u8, '-'), shortcutChar("Minus", keyFor("Minus").?));
+    // Every spelling keyFor accepts is checked, not only the plain name.
+    try t.expectEqual(@as(?u8, '-'), shortcutChar("mi_nus", keyFor("mi_nus").?));
+    try t.expectEqual(@as(?u8, '.'), shortcutChar("Period ", keyFor("Period ").?));
+    try t.expectEqual(@as(?u8, '+'), shortcutChar("plus", keyFor("plus").?));
+    try t.expect(!shortcutSafe("com.apple.keylayout.British", shortcutChar("com-ma", keyFor("com-ma").?).?));
+    try t.expectEqual(@as(?u8, null), shortcutChar("enter", keyFor("enter").?));
+    try t.expectEqual(@as(?u8, null), shortcutChar(" ", keyFor(" ").?));
+    try t.expectEqual(@as(?u8, null), shortcutChar("space", keyFor("space").?));
+    try t.expectEqual(@as(?u8, null), shortcutChar("f5", keyFor("f5").?));
 }

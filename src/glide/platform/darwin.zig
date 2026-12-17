@@ -111,9 +111,17 @@ const Cf = struct {
     CFArrayGetCount: *const fn (Ref) callconv(.c) CFIndex,
     CFArrayGetValueAtIndex: *const fn (Ref, CFIndex) callconv(.c) ?Ref,
     CFDictionaryGetValue: *const fn (Ref, ?*const anyopaque) callconv(.c) ?Ref,
+    /// For the keyboard layout id (`layoutId`); thread-safe, unlike Text Input Sources.
+    CFPreferencesCopyAppValue: ?*const fn (Ref, Ref) callconv(.c) ?Ref,
+    CFPreferencesAppSynchronize: ?*const fn (Ref) callconv(.c) Boolean,
     /// Data symbols: the address of a `const CFBooleanRef`.
     kCFBooleanTrue: *const Ref,
     kCFBooleanFalse: *const Ref,
+};
+
+/// libproc in libSystem.
+const Proc = struct {
+    proc_pidpath: *const fn (c_int, [*]u8, u32) callconv(.c) c_int,
 };
 
 /// ApplicationServices.framework (HIServices).
@@ -212,6 +220,8 @@ const Lib = struct {
     cf: Cf,
     ax: Ax,
     cg: Cg,
+    /// libproc, for the executable path behind a pid; null when missing.
+    proc: ?Proc,
     names: [n_names]Ref,
     /// CFArray of the first `fetch_len` names, and the same without AXChildren.
     fetch: Ref,
@@ -259,6 +269,7 @@ fn load() ?Lib {
     l.ax = resolve(Ax, fw ++ "ApplicationServices.framework/ApplicationServices") orelse
         resolve(Ax, fw ++ "ApplicationServices.framework/Frameworks/HIServices.framework/HIServices") orelse return null;
     l.cg = resolve(Cg, fw ++ "CoreGraphics.framework/CoreGraphics") orelse return null;
+    l.proc = resolve(Proc, "/usr/lib/libSystem.B.dylib");
     for (&l.names, 0..) |*slot, i| {
         const s = @tagName(@as(N, @fromBackingInt(@intCast(i))));
         slot.* = l.cf.CFStringCreateWithCString(null, s.ptr, kCFStringEncodingUTF8) orelse return null;
@@ -437,12 +448,15 @@ fn captureWith(l: *const Lib, b: *dom.Builder, opts: backend.CaptureOptions) Err
     var app_name = copyText(l, app, .AXTitle, &name_buf);
     if (app_name.len == 0) app_name = target.name;
     if (app_name.len == 0) app_name = if (windowOwner(l, .{ .pid = pid }, &name_buf)) |o| o.name else "";
-    snap.app = try snap.allocator().dupe(u8, app_name);
-    snap.screen = rectOf(l.cg.CGDisplayBounds(l.cg.CGMainDisplayID()));
+    // These names are localized ("Schlüsselbundverwaltung"); the executable
+    // name is not, so a sensitive app is still masked on any language.
+    var exe_buf: [4096]u8 = undefined;
+    snap.app = try snap.allocator().dupe(u8, tables.maskName(app_name, exePath(l, pid, &exe_buf)));
 
     // An app with no window (Finder over the desktop) shows only its menus.
     const win = frontWindow(l, app);
     defer if (win) |x| l.release(x);
+    snap.screen = windowScreen(l, win);
     const all = desktop(l);
     var w: Walker = .{
         .l = l,
@@ -584,6 +598,41 @@ fn desktop(l: *const Lib) dom.Rect {
     var u = rectOf(l.cg.CGDisplayBounds(ids[0]));
     for (ids[1..@min(n, ids.len)]) |id| u = tables.unionRect(u, rectOf(l.cg.CGDisplayBounds(id)));
     return u;
+}
+
+/// The executable path of `pid`, or "" when libproc cannot tell.
+fn exePath(l: *const Lib, pid: i32, buf: *[4096]u8) []const u8 {
+    const p = l.proc orelse return "";
+    if (pid <= 0) return "";
+    const n = p.proc_pidpath(pid, buf, buf.len);
+    if (n <= 0) return "";
+    return buf[0..@min(@as(usize, @intCast(n)), buf.len)];
+}
+
+/// The display the window is on (most of it), else the main display. Input
+/// and batch points are checked against `snap.screen`, so a window on a
+/// second display needs that display.
+fn windowScreen(l: *const Lib, win: ?Ref) dom.Rect {
+    const main = rectOf(l.cg.CGDisplayBounds(l.cg.CGMainDisplayID()));
+    const w = win orelse return main;
+    var frame: ?dom.Rect = null;
+    if (copy(l, w, .AXPosition)) |pv| {
+        defer l.release(pv);
+        if (copy(l, w, .AXSize)) |sv| {
+            defer l.release(sv);
+            var pos: CGPoint = undefined;
+            var size: CGSize = undefined;
+            if (axValue(l, pv, kAXValueCGPointType, &pos) and axValue(l, sv, kAXValueCGSizeType, &size))
+                frame = .{ .x = tables.px(pos.x), .y = tables.px(pos.y), .w = tables.px(size.width), .h = tables.px(size.height) };
+        }
+    }
+    var ids: [16]u32 = undefined;
+    var n: u32 = 0;
+    if (l.cg.CGGetActiveDisplayList(ids.len, &ids, &n) != 0) return main;
+    var rects: [16]dom.Rect = undefined;
+    const count = @min(n, ids.len);
+    for (ids[0..count], rects[0..count]) |id, *r| r.* = rectOf(l.cg.CGDisplayBounds(id));
+    return tables.displayFor(frame, rects[0..count], main);
 }
 
 fn rectOf(r: CGRect) dom.Rect {
@@ -1065,6 +1114,14 @@ fn keyCombo(l: *const Lib, key_name: []const u8, mods: backend.Modifiers) Error!
         if (len == key_name.len) return typeText(l, key_name);
         return error.ActionFailed;
     };
+    // A character key under Command, Control or Option is a shortcut, and
+    // apps read it through the active layout: the ANSI key code of "a" is
+    // Cmd+Q on AZERTY. Refuse where the layout may move the key. Checked on
+    // the resolved key code, so no spelling of a key name gets past it.
+    if (mods.super or mods.ctrl or mods.alt) if (tables.shortcutChar(key_name, k)) |c| {
+        var id_buf: [128]u8 = undefined;
+        if (!tables.shortcutSafe(layoutId(l, &id_buf), c)) return error.Unsupported;
+    };
     var m = mods;
     if (k.shift) m.shift = true;
     var held: [4]tables.ModKey = undefined;
@@ -1085,6 +1142,23 @@ fn keyCombo(l: *const Lib, key_name: []const u8, mods: backend.Modifiers) Error!
         ok = key(l, held[i].code, false, flags) and ok;
     }
     if (!ok) return error.ActionFailed;
+}
+
+/// The id of the active keyboard layout ("com.apple.keylayout.French"), or
+/// null when it cannot be read. Text Input Sources would be exact but must run
+/// on the main thread on recent macOS; the HIToolbox preference is readable
+/// from any thread.
+fn layoutId(l: *const Lib, buf: []u8) ?[]const u8 {
+    const copyValue = l.cf.CFPreferencesCopyAppValue orelse return null;
+    const domain = l.cf.CFStringCreateWithCString(null, "com.apple.HIToolbox", kCFStringEncodingUTF8) orelse return null;
+    defer l.release(domain);
+    const k = l.cf.CFStringCreateWithCString(null, "AppleCurrentKeyboardLayoutInputSourceID", kCFStringEncodingUTF8) orelse return null;
+    defer l.release(k);
+    if (l.cf.CFPreferencesAppSynchronize) |sync| _ = sync(domain);
+    const v = copyValue(k, domain) orelse return null;
+    defer l.release(v);
+    const id = text(l, v, buf);
+    return if (id.len == 0) null else id;
 }
 
 fn key(l: *const Lib, code: u16, down: bool, flags: u64) bool {
@@ -1419,6 +1493,8 @@ const Fake = struct {
         l.cg = undefined;
         l.cf.CFRetain = &retain;
         l.cf.CFRelease = &release;
+        l.cf.CFPreferencesCopyAppValue = null;
+        l.cf.CFPreferencesAppSynchronize = null;
         l.cf.CFGetTypeID = &typeId;
         l.cf.CFEqual = &equal;
         l.cf.CFStringGetLength = &length;
@@ -1454,6 +1530,7 @@ const Fake = struct {
         l.fetch = array(full);
         l.system = elem(&system);
         l.source = null;
+        l.proc = null;
         l.t_string = @backingInt(Kind.string);
         l.t_number = @backingInt(Kind.number);
         l.t_bool = @backingInt(Kind.boolean);

@@ -237,23 +237,40 @@ pub fn formatNumber(buf: []u8, v: f64) []const u8 {
 
 /// Whether the shell may open `target`: no UNC or device path (`\\host\x`,
 /// `//host/x`, `\\?\`), which would fetch and run code from elsewhere, and
-/// no URL scheme outside `allowedScheme`.
+/// no URL scheme outside `allowedScheme`. The shell reads any
+/// `[alnum+.-]{2,}:` prefix as a scheme whatever follows the colon
+/// (`search-ms:0&crumb=...` too), and a local path only ever has its colon
+/// at index 1, so any other colon must follow an allowed scheme.
 pub fn shellTargetAllowed(target: []const u8) bool {
-    if (target.len >= 2 and (target[0] == '\\' or target[0] == '/') and (target[1] == '\\' or target[1] == '/')) return false;
-    if (urlScheme(target)) |scheme| return allowedScheme(scheme);
-    return true;
+    const t = std.mem.trimStart(u8, target, " \t\r\n");
+    // `\??\UNC\host\x` is the NT form of a UNC path, which Win32 path calls
+    // pass through, so `\?` is refused with `\\`.
+    if (t.len >= 2 and (t[0] == '\\' or t[0] == '/') and (t[1] == '\\' or t[1] == '/' or t[1] == '?')) return false;
+    const colon = std.mem.indexOfScalar(u8, t, ':') orelse return true;
+    if (colon == 1 and std.ascii.isAlphabetic(t[0])) return true; // a drive letter
+    if (shellScheme(t)) |scheme| return allowedScheme(scheme);
+    return false;
 }
 
-/// The scheme of a URL ("https" in "https://x"), or null when there is none.
-/// A one-letter scheme is a drive letter and `host:8080` is a port, not schemes.
-pub fn urlScheme(url: []const u8) ?[]const u8 {
-    const colon = std.mem.indexOfScalar(u8, url, ':') orelse return null;
-    if (colon < 2 or !std.ascii.isAlphabetic(url[0])) return null;
-    if (colon + 1 < url.len and std.ascii.isDigit(url[colon + 1])) return null;
-    for (url[1..colon]) |c| {
+/// The scheme the shell sees in `target` ("search-ms" in "search-ms:0"):
+/// a letter, then letters, digits, `+`, `.` or `-`, then a colon at index 2
+/// or later. Null when there is none.
+pub fn shellScheme(target: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, target, ':') orelse return null;
+    if (colon < 2 or !std.ascii.isAlphabetic(target[0])) return null;
+    for (target[1..colon]) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '.' and c != '-') return null;
     }
-    return url[0..colon];
+    return target[0..colon];
+}
+
+/// The scheme of a URL ("https" in "https://x"), or null when there is none,
+/// for `openUrl`'s choice whether to add `https://`: `host:8080` is a port,
+/// not a scheme. Not a safety check: use `shellTargetAllowed` for that.
+pub fn urlScheme(url: []const u8) ?[]const u8 {
+    const scheme = shellScheme(url) orelse return null;
+    if (scheme.len + 1 < url.len and std.ascii.isDigit(url[scheme.len + 1])) return null;
+    return scheme;
 }
 
 /// Schemes `openUrl` passes to the shell. Others (file:, search-ms:,
@@ -405,6 +422,16 @@ test "the shell opens only local targets and safe schemes" {
     try std.testing.expect(!shellTargetAllowed("search-ms:query=x"));
     try std.testing.expect(!shellTargetAllowed("file:///C:/x.exe"));
     try std.testing.expect(!shellTargetAllowed("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+    // A digit after the colon is still a scheme to the shell.
+    try std.testing.expect(!shellTargetAllowed("search-ms:0&crumb=location:\\\\evil.example\\share"));
+    try std.testing.expect(!shellTargetAllowed("ms-msdt:0/id"));
+    try std.testing.expect(!shellTargetAllowed("file:0"));
+    try std.testing.expect(!shellTargetAllowed(" search-ms:query=x"));
+    try std.testing.expect(!shellTargetAllowed("ms msdt:0")); // not a path either
+    try std.testing.expect(!shellTargetAllowed("\\??\\UNC\\evil.example\\share\\x.exe"));
+    try std.testing.expect(shellTargetAllowed("\\Tools\\app.exe"));
+    try std.testing.expect(shellTargetAllowed("https://localhost:8080/x"));
+    try std.testing.expect(shellTargetAllowed("D:\\Tools\\app.exe"));
 }
 
 test "url schemes and app names" {

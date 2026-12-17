@@ -1,8 +1,10 @@
 //! Synthetic input on X11 through XTest (libX11 + libXtst opened with
 //! `std.DynLib`). Used for "live" mode and as the fallback when an element
-//! cannot be driven through AT-SPI. Pure Wayland sessions have no global
-//! input injection without a portal; there this returns `Unsupported` and the
-//! app falls back to its portal path.
+//! cannot be driven through AT-SPI. Wayland sessions have no global input
+//! injection without a portal: XTest through XWayland reaches only X11
+//! clients, so there (XDG_SESSION_TYPE=wayland, or WAYLAND_DISPLAY set) this
+//! returns `Unsupported` even when DISPLAY is set, and the app falls back to
+//! its portal path.
 
 const std = @import("std");
 const backend = @import("../backend.zig");
@@ -28,7 +30,42 @@ const Fns = struct {
     XTestFakeMotionEvent: *const fn (*Display, c_int, c_int, c_int, c_ulong) callconv(.c) c_int,
     XTestFakeButtonEvent: *const fn (*Display, c_uint, c_int, c_ulong) callconv(.c) c_int,
     XTestFakeKeyEvent: *const fn (*Display, c_uint, c_int, c_ulong) callconv(.c) c_int,
+    XDefaultRootWindow: *const fn (*Display) callconv(.c) c_ulong,
+    XInternAtom: *const fn (*Display, [*:0]const u8, c_int) callconv(.c) c_ulong,
+    XGetWindowProperty: *const fn (*Display, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong, *c_ulong, *c_int, *c_ulong, *c_ulong, *?[*]u8) callconv(.c) c_int,
+    XkbGetState: *const fn (*Display, c_uint, *XkbState) callconv(.c) c_int,
+    XkbLockGroup: *const fn (*Display, c_uint, c_uint) callconv(.c) c_int,
+    XkbLockModifiers: *const fn (*Display, c_uint, c_uint, c_uint) callconv(.c) c_int,
+    XSetErrorHandler: *const fn (ErrorHandler) callconv(.c) ErrorHandler,
+    XChangeProperty: *const fn (*Display, c_ulong, c_ulong, c_ulong, c_int, c_int, [*]const u8, c_int) callconv(.c) c_int,
+    XDeleteProperty: *const fn (*Display, c_ulong, c_ulong) callconv(.c) c_int,
 };
+
+const ErrorHandler = ?*const fn (*Display, *anyopaque) callconv(.c) c_int;
+
+fn ignoreXError(_: *Display, _: *anyopaque) callconv(.c) c_int {
+    return 0;
+}
+
+/// XkbStateRec from XKBstr.h.
+const XkbState = extern struct {
+    group: u8,
+    locked_group: u8,
+    base_group: u16,
+    latched_group: u16,
+    mods: u8,
+    base_mods: u8,
+    latched_mods: u8,
+    locked_mods: u8,
+    compat_state: u8,
+    grab_mods: u8,
+    compat_grab_mods: u8,
+    lookup_mods: u8,
+    compat_lookup_mods: u8,
+    ptr_buttons: u16,
+};
+const xkb_use_core_kbd: c_uint = 0x0100;
+const lock_mask: c_uint = 1 << 1;
 
 const X = struct {
     f: Fns,
@@ -42,12 +79,45 @@ const X = struct {
 var state: enum { untried, ok, no_libs, no_display } = .untried;
 var conn: X = undefined;
 
-/// Keycodes remapped to keysyms the layout lacks (xdotool's technique). They
-/// stay mapped until the next keyboard batch, so the target app has long
-/// since translated the events that used them; restoring right away races
-/// the client's keymap refresh and drops characters.
+/// Keycodes remapped to keysyms the layout lacks (xdotool's technique).
+/// XSync only says the server has queued the events; the client translates
+/// them later, through the keymap as it is then. So a scratch keycode is
+/// never remapped or restored until `settle_ns` after its last use: a later
+/// batch reuses the mappings it finds, a batch with more distinct characters
+/// than spare keycodes pauses before recycling them, and the keycodes go back
+/// to NoSymbol only at a batch that starts after `restore_ns`.
 var scratch: [64]struct { code: u8, sym: KeySym } = undefined;
 var scratch_n: usize = 0;
+/// Monotonic time of the last batch that typed through a scratch keycode.
+var scratch_used_ns: u64 = 0;
+const settle_ns: u64 = 100 * std.time.ns_per_ms;
+const restore_ns: u64 = 1000 * std.time.ns_per_ms;
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
+}
+
+fn sleepNs(ns: u64) void {
+    var ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    _ = std.c.nanosleep(&ts, null);
+}
+
+/// Whether this is a Wayland session, where XTest reaches XWayland clients
+/// only and native windows never see the events.
+fn waylandSession(session_type: ?[]const u8, wayland_display: ?[]const u8) bool {
+    if (session_type) |t| if (std.ascii.eqlIgnoreCase(t, "wayland")) return true;
+    return wayland_display != null and wayland_display.?.len > 0;
+}
+
+fn envSlice(name: [*:0]const u8) ?[]const u8 {
+    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+}
+
+fn onWayland() bool {
+    return waylandSession(envSlice("XDG_SESSION_TYPE"), envSlice("WAYLAND_DISPLAY"));
+}
 
 /// Why `connect` failed, for `probe`.
 pub fn unavailableReason() []const u8 {
@@ -57,6 +127,7 @@ pub fn unavailableReason() []const u8 {
         else
             "no X display: synthetic input is unavailable";
     }
+    if (onWayland()) return "Wayland session: XTest reaches only XWayland windows, synthetic input needs the portal";
     return switch (state) {
         .no_libs => "libXtst.so.6 not found: install libxtst6 for synthetic input",
         .no_display => "cannot open the X display: synthetic input is unavailable",
@@ -91,6 +162,7 @@ fn display() ?*X {
 
 /// The display, when it can take synthetic input.
 pub fn connect() backend.Error!*X {
+    if (onWayland()) return error.Unsupported;
     const x = display() orelse return error.Unsupported;
     return if (x.xtest) x else error.Unsupported;
 }
@@ -100,6 +172,52 @@ pub fn screenSize() ?dom.Rect {
     const x = display() orelse return null;
     const s = x.f.XDefaultScreen(x.dpy);
     return .{ .w = x.f.XDisplayWidth(x.dpy, s), .h = x.f.XDisplayHeight(x.dpy, s) };
+}
+
+/// The window manager's view of the focused X11 window (EWMH).
+pub const Active = union(enum) {
+    /// No display, no EWMH window manager, or no window focused.
+    unknown,
+    /// A focused window that does not say whose it is (_NET_WM_PID).
+    no_pid,
+    pid: i32,
+};
+
+/// One CARDINAL/WINDOW value of a 32-bit property, when set.
+fn prop32(x: *X, win: c_ulong, atom_name: [*:0]const u8) ?c_ulong {
+    const atom = x.f.XInternAtom(x.dpy, atom_name, 1);
+    if (atom == 0) return null;
+    var kind: c_ulong = 0;
+    var format: c_int = 0;
+    var n: c_ulong = 0;
+    var after: c_ulong = 0;
+    var data: ?[*]u8 = null;
+    // AnyPropertyType is 0; Success is 0.
+    if (x.f.XGetWindowProperty(x.dpy, win, atom, 0, 1, 0, 0, &kind, &format, &n, &after, &data) != 0) return null;
+    const d = data orelse return null;
+    defer _ = x.f.XFree(d);
+    if (format != 32 or n < 1) return null;
+    // Format-32 data comes back as an array of C longs.
+    return @as([*]align(1) const c_ulong, @ptrCast(d))[0];
+}
+
+/// The pid behind _NET_ACTIVE_WINDOW, read when AT-SPI shows no active
+/// window, to tell whether the focused window belongs to another app.
+pub fn activeWindow() Active {
+    // Under Wayland the XWayland root names only X11 windows, and may keep
+    // naming one after a native window took the focus.
+    if (onWayland()) return .unknown;
+    const x = display() orelse return .unknown;
+    // _NET_ACTIVE_WINDOW can name a window that just closed. Reading its
+    // property then fails with BadWindow, and Xlib's default error handler
+    // exits the process. Both reads are round trips, so their errors are
+    // handled before the old handler is back.
+    const old = x.f.XSetErrorHandler(&ignoreXError);
+    defer _ = x.f.XSetErrorHandler(old);
+    const win = prop32(x, x.f.XDefaultRootWindow(x.dpy), "_NET_ACTIVE_WINDOW") orelse return .unknown;
+    if (win == 0) return .unknown;
+    const pid = prop32(x, win, "_NET_WM_PID") orelse return .no_pid;
+    return .{ .pid = @intCast(pid & 0x7fffffff) };
 }
 
 pub fn input(ev: backend.InputEvent) backend.Error!void {
@@ -131,8 +249,18 @@ pub fn input(ev: backend.InputEvent) backend.Error!void {
             wheel(x, s.dy, wheelButton(.vertical, s.dy));
             wheel(x, s.dx, wheelButton(.horizontal, s.dx));
         },
-        .key => |k| try keyCombo(x, k.key, k.mods),
-        .text => |t| try typeText(x, t),
+        .key => |k| {
+            // A CapsLock press must toggle CapsLock, not be undone by the
+            // restore.
+            const saved = if (keepsLayout(keysymForName(x, k.key))) Layout{} else neutralLayout(x);
+            defer restoreLayout(x, saved);
+            try keyCombo(x, k.key, k.mods);
+        },
+        .text => |t| {
+            const saved = neutralLayout(x);
+            defer restoreLayout(x, saved);
+            try typeText(x, t);
+        },
     }
 }
 
@@ -166,6 +294,35 @@ fn wheel(x: *X, delta: i32, button: c_uint) void {
     for (0..n) |_| clickButton(x, button);
 }
 
+/// The locked XKB group and Lock modifier before a keyboard batch.
+const Layout = struct { group: u8 = 0, caps: bool = false };
+
+/// Locks the first group and releases CapsLock for a keyboard batch: keycodes
+/// are looked up in group 1 without Lock, and XTest events go through the
+/// current XKB state, so a second layout or CapsLock would change every
+/// typed character (xdotool's --clearmodifiers).
+fn neutralLayout(x: *X) Layout {
+    var st: XkbState = std.mem.zeroes(XkbState);
+    if (x.f.XkbGetState(x.dpy, xkb_use_core_kbd, &st) != 0) return .{};
+    const saved: Layout = .{ .group = st.locked_group, .caps = st.locked_mods & lock_mask != 0 };
+    if (saved.group != 0) _ = x.f.XkbLockGroup(x.dpy, xkb_use_core_kbd, 0);
+    if (saved.caps) _ = x.f.XkbLockModifiers(x.dpy, xkb_use_core_kbd, lock_mask, 0);
+    return saved;
+}
+
+/// Keys that change the lock state themselves: CapsLock and Shift Lock.
+fn keepsLayout(sym: ?KeySym) bool {
+    const s = sym orelse return false;
+    return s == 0xffe5 or s == 0xffe6;
+}
+
+/// Puts back what `neutralLayout` changed. The server applies it after the
+/// batch's key events, which already carry the neutral state.
+fn restoreLayout(x: *X, saved: Layout) void {
+    if (saved.group != 0) _ = x.f.XkbLockGroup(x.dpy, xkb_use_core_kbd, saved.group);
+    if (saved.caps) _ = x.f.XkbLockModifiers(x.dpy, xkb_use_core_kbd, lock_mask, lock_mask);
+}
+
 fn key(x: *X, code: u8, down: bool) void {
     _ = x.f.XTestFakeKeyEvent(x.dpy, code, @intFromBool(down), 0);
 }
@@ -194,10 +351,13 @@ const Keymap = struct {
 
     /// The keycode producing `sym` on the first group, and whether that
     /// needs Shift (column 1).
+    /// Scratch keycodes are skipped: their mapping may have changed since
+    /// the keymap was loaded.
     fn find(km: Keymap, sym: KeySym) ?struct { code: u8, shift: bool } {
         for (0..km.count) |i| {
             const r = km.row(i);
             const code: u8 = @intCast(km.min + @as(c_int, @intCast(i)));
+            if (isScratch(code)) continue;
             if (r[0] == sym) return .{ .code = code, .shift = false };
             if (r.len > 1 and r[1] == sym) return .{ .code = code, .shift = true };
         }
@@ -218,30 +378,63 @@ const Keymap = struct {
     }
 };
 
-/// Puts every scratch keycode back to NoSymbol.
+fn markScratchUse() void {
+    if (scratch_n > 0) scratch_used_ns = nowNs();
+}
+
+fn isScratch(code: u8) bool {
+    for (scratch[0..scratch_n]) |s| if (s.code == code) return true;
+    return false;
+}
+
+/// Puts every scratch keycode back to NoSymbol, once the client has had
+/// `restore_ns` to translate the last events that used them.
 fn restoreScratch(x: *X) void {
+    if (scratch_n == 0 or nowNs() -| scratch_used_ns < restore_ns) return;
     const none = [2]KeySym{ no_symbol, no_symbol };
     for (scratch[0..scratch_n]) |s| _ = x.f.XChangeKeyboardMapping(x.dpy, s.code, 2, &none, 1);
     scratch_n = 0;
 }
 
+/// How `codeFor` gets a keycode for a keysym.
+const Pick = union(enum) {
+    /// On the layout, or already on a scratch keycode.
+    have: struct { u8, bool },
+    /// Scratch slot `i` is free to map.
+    slot: usize,
+    /// Every scratch slot holds a character typed recently.
+    full,
+    /// No layout key and no spare keycode at all.
+    none,
+};
+
+fn pick(km: Keymap, sym: KeySym) Pick {
+    for (scratch[0..scratch_n]) |s| if (s.sym == sym) return .{ .have = .{ s.code, false } };
+    if (km.find(sym)) |k| return .{ .have = .{ k.code, k.shift } };
+    for (scratch[0..scratch_n], 0..) |s, i| if (s.sym == no_symbol) return .{ .slot = i };
+    if (scratch_n < scratch.len) if (km.spare()) |code| {
+        scratch[scratch_n] = .{ .code = code, .sym = no_symbol };
+        scratch_n += 1;
+        return .{ .slot = scratch_n - 1 };
+    };
+    return if (scratch_n == 0) .none else .full;
+}
+
 /// Returns a keycode for `sym`, remapping a spare keycode when the layout
 /// has none, plus whether Shift is needed.
 fn codeFor(x: *X, km: Keymap, sym: KeySym) backend.Error!struct { u8, bool } {
-    if (km.find(sym)) |k| return .{ k.code, k.shift };
-    for (scratch[0..scratch_n]) |s| if (s.sym == sym) return .{ s.code, false };
-    const slot = if (scratch_n < scratch.len) blk: {
-        const code = km.spare() orelse break :blk null;
-        scratch[scratch_n] = .{ .code = code, .sym = 0 };
-        scratch_n += 1;
-        break :blk scratch_n - 1;
-    } else null;
-    // Out of spare keycodes: flush and recycle the oldest one.
-    const i = slot orelse blk: {
-        if (scratch_n == 0) return error.ActionFailed;
-        _ = x.f.XSync(x.dpy, 0);
-        std.mem.rotate(@TypeOf(scratch[0]), scratch[0..scratch_n], 1);
-        break :blk scratch_n - 1;
+    const i = switch (pick(km, sym)) {
+        .have => |h| return h,
+        .slot => |i| i,
+        .none => return error.ActionFailed,
+        // Out of spare keycodes: let the client translate what it has, then
+        // free every slot at once, so long text pauses once per slot count.
+        .full => blk: {
+            _ = x.f.XSync(x.dpy, 0);
+            sleepNs(settle_ns);
+            for (scratch[0..scratch_n]) |*s| s.sym = no_symbol;
+            break :blk 0;
+        },
     };
     scratch[i].sym = sym;
     const both = [2]KeySym{ sym, sym };
@@ -262,6 +455,7 @@ fn typeText(x: *X, text: []const u8) backend.Error!void {
     const km = try Keymap.load(x);
     defer km.free(x);
     const shift = km.find(0xffe1);
+    defer markScratchUse();
     var it = std.unicode.Utf8View.initUnchecked(text).iterator();
     while (it.nextCodepoint()) |cp| {
         const k = try codeFor(x, km, keysymOf(cp));
@@ -275,6 +469,7 @@ fn keyCombo(x: *X, name: []const u8, mods: backend.Modifiers) backend.Error!void
     const km = try Keymap.load(x);
     defer km.free(x);
     const k = try codeFor(x, km, sym);
+    defer markScratchUse();
     var buf: [4]u8 = undefined;
     const held = modifierCodes(km, mods, k[1], &buf) orelse return error.ActionFailed;
     for (held) |c| key(x, c, true);
@@ -386,4 +581,54 @@ test "keysyms for text and key names" {
     try std.testing.expectEqual(@as(KeySym, 0xff0d), namedKeysym("Enter").?);
     try std.testing.expectEqual(@as(KeySym, 0xffc9), namedKeysym("f12").?);
     try std.testing.expectEqual(@as(?KeySym, null), namedKeysym("f0"));
+}
+
+test "Wayland sessions report no XTest input" {
+    try std.testing.expect(waylandSession("wayland", null));
+    try std.testing.expect(waylandSession("x11", "wayland-0"));
+    try std.testing.expect(!waylandSession("x11", null));
+    try std.testing.expect(!waylandSession(null, ""));
+}
+
+test "scratch keycodes are reused, never remapped while in use" {
+    defer scratch_n = 0;
+    scratch_n = 0;
+    // Keycodes 8..11: 'a' on 8, then three empty ones.
+    var syms = [_]KeySym{ 'a', 'A', 0, 0, 0, 0, 0, 0 };
+    const km: Keymap = .{ .syms = &syms, .per = 2, .min = 8, .count = 4 };
+    try std.testing.expectEqual(@as(u8, 8), pick(km, 'a').have[0]);
+    // A new character takes the highest spare keycode.
+    const first = pick(km, 0xe9).slot;
+    scratch[first].sym = 0xe9;
+    try std.testing.expectEqual(@as(u8, 11), scratch[first].code);
+    // A later batch reuses it while it is still mapped (the server map now
+    // has it, but `find` skips scratch keycodes).
+    syms[6] = 0xe9;
+    syms[7] = 0xe9;
+    try std.testing.expectEqual(@as(u8, 11), pick(km, 0xe9).have[0]);
+    const second = pick(km, 0xea).slot;
+    scratch[second].sym = 0xea;
+    const third = pick(km, 0xeb).slot;
+    scratch[third].sym = 0xeb;
+    // All three in use: the caller must pause before recycling.
+    try std.testing.expect(pick(km, 0xec) == .full);
+    // Freed slots are taken in order.
+    for (scratch[0..scratch_n]) |*s| s.sym = no_symbol;
+    try std.testing.expectEqual(@as(usize, 0), pick(km, 0xec).slot);
+    scratch[0].sym = 0xec;
+    // The batch's keymap still says keycode 11 types U+00E9; it no longer does.
+    try std.testing.expectEqual(@as(usize, 1), pick(km, 0xe9).slot);
+}
+
+test "a CapsLock key is not undone by the layout restore" {
+    try std.testing.expect(keepsLayout(namedKeysym("capslock")));
+    try std.testing.expect(!keepsLayout(namedKeysym("end")));
+    try std.testing.expect(!keepsLayout('a'));
+    try std.testing.expect(!keepsLayout(null));
+}
+
+test "XkbStateRec layout" {
+    try std.testing.expectEqual(@as(usize, 18), @sizeOf(XkbState));
+    try std.testing.expectEqual(@as(usize, 9), @offsetOf(XkbState, "locked_mods"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(XkbState, "ptr_buttons"));
 }

@@ -686,19 +686,16 @@ fn setValue(el: *w.Element, value: []const u8) Error!void {
     return error.ActionFailed;
 }
 
-/// IUIAutomationElement3::ShowContextMenu (Windows 8.1+), else focus the
-/// element and press Shift+F10.
+/// IUIAutomationElement3::ShowContextMenu (Windows 8.1+). No synthetic
+/// Shift+F10 here: input belongs to the engine's fallback, which honours
+/// `ghost`, the read-by-name rule and the emergency stop and reports
+/// `via=input`, so a failure is returned for it to decide.
 fn showMenu(el: *w.Element) Error!void {
     var e3: ?*anyopaque = null;
-    if (el.vt.unk.QueryInterface(el, &w.IID_IUIAutomationElement3, &e3) >= 0) {
-        if (e3) |p| {
-            defer releaseUnknown(p);
-            if (w.slot(w.Fn0, p, w.element3_show_context_menu)(p) >= 0) return;
-        }
-    }
-    const hr = el.vt.SetFocus(el);
-    if (hr < 0) return hresultError(hr);
-    try input(.{ .key = .{ .key = "f10", .mods = .{ .shift = true } } });
+    if (el.vt.unk.QueryInterface(el, &w.IID_IUIAutomationElement3, &e3) < 0) return error.Unsupported;
+    const p = e3 orelse return error.Unsupported;
+    defer releaseUnknown(p);
+    if (!try done(w.slot(w.Fn0, p, w.element3_show_context_menu)(p))) return error.ActionFailed;
 }
 
 // Synthetic input.

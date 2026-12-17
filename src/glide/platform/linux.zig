@@ -224,34 +224,57 @@ fn findTarget(f: *const Fns, want: []const u8) backend.Error!Target {
     const n = childCount(f, desk);
     if (n <= 0) return error.PermissionDenied;
     if (want.len > 0) {
+        var skipped = false;
         for (0..2) |pass| {
             var i = n;
             while (i > 0) {
                 i -= 1;
                 const app = child(f, desk, i) orelse continue;
+                const pid = pidOf(f, app);
+                const t0 = nowNs();
+                if (stalls.skips(pid, t0)) {
+                    skipped = true;
+                    f.unref(app);
+                    continue;
+                }
                 const win = if (pass == 1)
                     titledWindow(f, app, want)
                 else if (nameMatches(f, app, want))
                     if (frontWindow(f, app, false)) |fw| fw.win else null
                 else
                     null;
+                stalls.note(pid, t0, nowNs(), win != null);
                 if (win) |w| return .{ .app = app, .window = w };
                 f.unref(app);
             }
         }
-        return error.NotFound;
+        // The app asked for may be the one that is not answering.
+        return if (skipped) error.ActionFailed else error.NotFound;
     }
-    if (last) |t| if (topState(f, t.window) == .active) {
-        _ = f.g_object_ref(t.app);
-        _ = f.g_object_ref(t.window);
-        return t;
-    };
+    if (last) |t| {
+        const t0 = nowNs();
+        if (topState(f, t.window) == .active) {
+            _ = f.g_object_ref(t.app);
+            _ = f.g_object_ref(t.window);
+            return t;
+        }
+        stalls.note(pidOf(f, t.app), t0, nowNs(), false);
+    }
     var fallback: ?Target = null;
     var i = n;
     while (i > 0) {
         i -= 1;
         const app = child(f, desk, i) orelse continue;
-        const fw = frontWindow(f, app, fallback != null) orelse {
+        // Vouy itself registers on AT-SPI (accesskit); it is never the target.
+        const pid = pidOf(f, app);
+        const t0 = nowNs();
+        if ((pid > 0 and pid == std.c.getpid()) or stalls.skips(pid, t0)) {
+            f.unref(app);
+            continue;
+        }
+        const scanned = frontWindow(f, app, fallback != null);
+        stalls.note(pid, t0, nowNs(), scanned != null);
+        const fw = scanned orelse {
             f.unref(app);
             continue;
         };
@@ -262,7 +285,68 @@ fn findTarget(f: *const Fns, want: []const u8) backend.Error!Target {
         }
         if (fallback == null) fallback = t else t.release(f);
     }
-    return remember(f, fallback orelse return error.NotFound);
+    const fb = fallback orelse return error.NotFound;
+    if (!fallbackIsFocused(x11.activeWindow(), pidOf(f, fb.app))) {
+        fb.release(f);
+        return error.NotFound;
+    }
+    return remember(f, fb);
+}
+
+fn pidOf(f: *const Fns, app: *Acc) i32 {
+    var err: at.Err = null;
+    const pid = f.atspi_accessible_get_process_id(app, &err);
+    if (f.failed(&err)) return 0;
+    return @bitCast(pid);
+}
+
+/// Apps that timed out while the engine scanned for the target. Each is
+/// skipped for `skip_ns`, so one hung app costs a 0.8 s timeout every few
+/// seconds instead of on every capture. Keyed by pid: asking the bus for an
+/// app's pid does not call the app.
+const Stalls = struct {
+    list: [8]struct { pid: i32 = 0, until: u64 = 0 } = @splat(.{}),
+
+    /// A scan of one app this slow hit at least one 0.8 s call timeout.
+    const slow_ns: u64 = 700 * std.time.ns_per_ms;
+    const skip_ns: u64 = 5 * std.time.ns_per_s;
+
+    fn skips(st: *const Stalls, pid: i32, now: u64) bool {
+        if (pid <= 0) return false;
+        for (st.list) |e| if (e.pid == pid and now < e.until) return true;
+        return false;
+    }
+
+    /// An app that answered (`found`) is not hung, only slow, as on its
+    /// first AT-SPI calls after launch: skipping it would fail the next
+    /// captures of an app that works.
+    fn note(st: *Stalls, pid: i32, start: u64, now: u64, found: bool) void {
+        if (found or pid <= 0 or now -| start < slow_ns) return;
+        var slot = &st.list[0];
+        for (&st.list) |*e| {
+            if (e.pid == pid) {
+                slot = e;
+                break;
+            }
+            if (e.until < slot.until) slot = e;
+        }
+        slot.* = .{ .pid = pid, .until = now +| skip_ns };
+    }
+};
+var stalls: Stalls = .{};
+
+/// Whether the newest app's shown window may stand in for the focused one
+/// when no AT-SPI window is ACTIVE. The focused window is often not on
+/// AT-SPI (a terminal, a game) or its app stopped answering; reading another
+/// app then would let tier 1 and synthetic clicks act in a window the user
+/// is not looking at. So the window manager's focused window must be the
+/// same app's, or unknown (no EWMH window manager, a Wayland session).
+fn fallbackIsFocused(active: x11.Active, app_pid: i32) bool {
+    return switch (active) {
+        .unknown => true,
+        .no_pid => false,
+        .pid => |p| app_pid > 0 and p == app_pid,
+    };
 }
 
 /// Caches the focused-app target so the next capture checks it first.
@@ -291,10 +375,12 @@ fn nowNs() u64 {
 }
 
 pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void {
-    const deadline = nowNs() +| deadlineMs(opts) *| std.time.ns_per_ms;
     const f = try atspi();
     const t = try findTarget(f, opts.app);
     defer t.release(f);
+    // The walk's budget starts once the target is found: a hung app met
+    // while scanning for it must not leave the walk no time at all.
+    const deadline = nowNs() +| deadlineMs(opts) *| std.time.ns_per_ms;
     const s = b.snap;
     const a = s.allocator();
     var own: at.Owned = .{};
@@ -311,6 +397,7 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
     var w: Walker = .{ .f = f, .b = b, .opts = opts, .clip = extents(f, t.window), .budget = opts.max_nodes *| 4 +| 64, .deadline = deadline };
     defer w.mark();
     if (!intersects(w.clip, s.screen)) w.clip = s.screen;
+    if (builtin.is_test) if (test_before_items) |hook| hook();
     var bulk = w.startBulk(t.app);
     defer if (bulk) |*items| items.deinit();
     if (bulk) |*items| {
@@ -328,6 +415,8 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
 
 /// Called between GetItems and the prefetch; the live test stops the app here.
 var test_after_items: ?*const fn () void = null;
+/// Called after the target is found, before GetItems.
+var test_before_items: ?*const fn () void = null;
 
 /// What the walker knows about an element before describing it: read from
 /// the bulk cache when the app has one, else asked call by call.
@@ -389,7 +478,10 @@ const Walker = struct {
     fn walk(w: *Walker, app: *Acc, window: *Acc) Error!void {
         try w.live();
         _ = w.f.g_object_ref(window);
+        const before = w.b.snap.nodes.items.len;
         try w.visit(window, w.item(window), null, 0);
+        // A window that did not answer is not an empty window.
+        if (w.b.snap.nodes.items.len == before) w.cut = true;
         w.clip = w.b.snap.screen;
         try w.popups(app, window);
     }
@@ -742,8 +834,9 @@ pub fn perform(handle: usize, action: backend.Action, value: []const u8) backend
         .toggle => try doAction(f, obj, &.{ .toggle, .press }, false),
         .expand, .collapse => {
             const want = action == .expand;
-            if (has(ss, f, S.expandable) and has(ss, f, S.expanded) == want) return;
-            try doAction(f, obj, &.{ .expand, .press }, false);
+            const expandable = has(ss, f, S.expandable);
+            if (expandable and has(ss, f, S.expanded) == want) return;
+            try doAction(f, obj, expandKinds(expandable), false);
         },
         .show_menu => try doAction(f, obj, &.{.menu}, false),
         .focus => {
@@ -758,6 +851,14 @@ pub fn perform(handle: usize, action: backend.Action, value: []const u8) backend
         .set_value => try setValue(f, obj, value),
         .select => try select(f, obj),
     }
+}
+
+/// The actions that may expand or collapse an element. Only an EXPANDABLE
+/// element (an expander, a combo box) may fall back to its press action: on
+/// any other element "click" is a plain press, and expand is never gated
+/// for confirmation, so `expand` on a "Delete" button must fail instead.
+fn expandKinds(expandable: bool) []const at.ActionKind {
+    return if (expandable) &.{ .expand, .press } else &.{.expand};
 }
 
 /// Maps a failed AT-SPI call to `NotFound` when the element is gone, else
@@ -907,6 +1008,37 @@ test "the walk stops at its deadline or budget and is marked cut" {
     if (@hasField(backend.CaptureOptions, "deadline_ms")) try std.testing.expectEqual(@as(u64, 40), deadlineMs(.{ .deadline_ms = 40 }));
 }
 
+test "expand never falls back to a press on a non-expandable element" {
+    try std.testing.expectEqualSlices(at.ActionKind, &.{.expand}, expandKinds(false));
+    try std.testing.expectEqualSlices(at.ActionKind, &.{ .expand, .press }, expandKinds(true));
+}
+
+test "an app that timed out is skipped for a while" {
+    var st: Stalls = .{};
+    const ms_ = std.time.ns_per_ms;
+    st.note(10, 0, 100 * ms_, false);
+    try std.testing.expect(!st.skips(10, 100 * ms_));
+    st.note(10, 0, 900 * ms_, true);
+    try std.testing.expect(!st.skips(10, 1000 * ms_));
+    st.note(10, 0, 900 * ms_, false);
+    try std.testing.expect(st.skips(10, 1000 * ms_));
+    try std.testing.expect(!st.skips(11, 1000 * ms_));
+    try std.testing.expect(!st.skips(10, 900 * ms_ + Stalls.skip_ns));
+    try std.testing.expect(!st.skips(0, 0));
+    // A full list replaces the entry that expires first.
+    for (0..9) |k| st.note(@intCast(20 + k), 0, (1000 + k) * ms_, false);
+    try std.testing.expect(!st.skips(10, 1000 * ms_));
+    try std.testing.expect(st.skips(28, 1000 * ms_));
+}
+
+test "the focus fallback needs the window manager to agree" {
+    try std.testing.expect(fallbackIsFocused(.unknown, 42));
+    try std.testing.expect(fallbackIsFocused(.{ .pid = 42 }, 42));
+    try std.testing.expect(!fallbackIsFocused(.{ .pid = 7 }, 42));
+    try std.testing.expect(!fallbackIsFocused(.{ .pid = 42 }, 0));
+    try std.testing.expect(!fallbackIsFocused(.no_pid, 42));
+}
+
 test "formatNumber and parseNumber" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("50", formatNumber(&buf, 50));
@@ -1044,6 +1176,54 @@ test "live: gtk3-widget-factory over AT-SPI and XTest" {
     try t.expectEqual(s.snap.nodes.items.len, after.snap.nodes.items.len);
     after.deinit();
 
+    // An app that hangs before GetItems never reads as an empty, complete
+    // window.
+    {
+        Live.stop_pid = @intCast(s.snap.pid);
+        test_before_items = Live.stopApp;
+        defer _ = std.c.kill(Live.stop_pid, .CONT);
+        defer test_before_items = null;
+        t0 = std.Io.Clock.awake.now(io);
+        if (Live.capture(io)) |hung| {
+            var h = hung;
+            defer h.deinit();
+            std.debug.print("capture of an app hung before GetItems: {d} nodes, complete={}\n", .{ h.snap.nodes.items.len, h.snap.complete });
+            try t.expect(!h.snap.complete);
+        } else |e| try t.expectEqual(error.ActionFailed, e);
+        std.debug.print("  after {d:.0} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
+    }
+    // A hung app costs its call timeouts once, then is skipped while the
+    // engine scans for the target.
+    {
+        Live.stop_pid = @intCast(s.snap.pid);
+        Live.stopApp();
+        defer stalls = .{};
+        defer _ = std.c.kill(Live.stop_pid, .CONT);
+        if (Live.capture(io)) |first| {
+            var l = first;
+            l.deinit();
+        } else |_| {}
+        t0 = std.Io.Clock.awake.now(io);
+        const second = Live.capture(io);
+        const took = ms(t0, std.Io.Clock.awake.now(io));
+        std.debug.print("second capture of a hung app: {d:.0} ms\n", .{took});
+        if (second) |l| {
+            var ll = l;
+            ll.deinit();
+            return error.HungAppRead;
+        } else |e| try t.expectEqual(error.ActionFailed, e);
+        try t.expect(took < 500);
+    }
+    // Expand on a plain toggle button fails instead of pressing it.
+    {
+        const tb = s.find(.button, "togglebutton", true) orelse return error.NoToggle;
+        try t.expectError(error.ActionFailed, perform(tb.handle, .expand, ""));
+        try t.expectError(error.ActionFailed, perform(tb.handle, .collapse, ""));
+        var l = try Live.capture(io);
+        defer l.deinit();
+        try t.expectEqual(tb.states.checked, (l.same(tb, tb.role) orelse return error.NoToggle).states.checked);
+    }
+
     // A capture that runs out of time keeps what it read, marked incomplete.
     // The deadline bounds calls to the app, so it shows on the per-element
     // walk; the bulk cache is walked whole.
@@ -1103,6 +1283,58 @@ test "live: gtk3-widget-factory over AT-SPI and XTest" {
     try t.expect(try Live.waitValue(io, entry, "Hi é€!"));
     try input(.{ .key = .{ .key = "backspace" } });
     try t.expect(try Live.waitValue(io, entry, "Hi é€"));
+
+    // A key right after text typed through a scratch keycode keeps the text.
+    try input(.{ .key = .{ .key = "a", .mods = .{ .ctrl = true } } });
+    try input(.{ .text = "aé" });
+    try input(.{ .key = .{ .key = "end" } });
+    try t.expect(try Live.waitValue(io, entry, "aé"));
+
+    // More distinct off-layout characters than spare keycodes.
+    const cyr = "абвгдежзийклмнопрстуфхцчшщъыьэю";
+    try input(.{ .key = .{ .key = "a", .mods = .{ .ctrl = true } } });
+    t0 = std.Io.Clock.awake.now(io);
+    try input(.{ .text = cyr });
+    std.debug.print("input text (31 Cyrillic): {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
+    try t.expect(try Live.waitValue(io, entry, cyr));
+
+    // CapsLock does not change typed text.
+    {
+        const x = try x11.connect();
+        _ = x.f.XkbLockModifiers(x.dpy, 0x100, 2, 2);
+        _ = x.f.XSync(x.dpy, 0);
+        defer {
+            _ = x.f.XkbLockModifiers(x.dpy, 0x100, 2, 0);
+            _ = x.f.XSync(x.dpy, 0);
+        }
+        try input(.{ .key = .{ .key = "a", .mods = .{ .ctrl = true } } });
+        try input(.{ .text = "Hello" });
+        try t.expect(try Live.waitValue(io, entry, "Hello"));
+    }
+
+    // A _NET_ACTIVE_WINDOW naming a closed window must not end the process
+    // (Xlib's default error handler exits), and under Wayland the XWayland
+    // root is not asked at all.
+    {
+        const E = struct {
+            extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+            extern "c" fn unsetenv([*:0]const u8) c_int;
+        };
+        const x = try x11.connect();
+        const root = x.f.XDefaultRootWindow(x.dpy);
+        const atom = x.f.XInternAtom(x.dpy, "_NET_ACTIVE_WINDOW", 0);
+        defer {
+            _ = x.f.XDeleteProperty(x.dpy, root, atom);
+            _ = x.f.XSync(x.dpy, 0);
+        }
+        const gone = [1]c_ulong{0x7ffffff0};
+        _ = x.f.XChangeProperty(x.dpy, root, atom, 33, 32, 0, @ptrCast(&gone), 1);
+        _ = x.f.XSync(x.dpy, 0);
+        try t.expect(x11.activeWindow() == .no_pid);
+        _ = E.setenv("WAYLAND_DISPLAY", "wayland-glide-test", 1);
+        defer _ = E.unsetenv("WAYLAND_DISPLAY");
+        try t.expect(x11.activeWindow() == .unknown);
+    }
 }
 
 const backendCapture = capture;

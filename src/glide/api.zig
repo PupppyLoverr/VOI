@@ -266,9 +266,19 @@ pub fn Engine(comptime P: type) type {
         }
 
         /// The current snapshot, or a new one when there is none or `fresh`.
+        /// A fresh read takes at least as many nodes as the current snapshot
+        /// holds: ids carry over only from the snapshot just before, so a
+        /// smaller read would renumber every element past its budget.
         fn ensureSnapshot(self: *Self, gpa: Allocator, fresh: bool) backend.Error!*dom.Snapshot {
             if (self.snap) |s| if (!fresh) return s;
-            return self.recapture(gpa, .{ .max_nodes = default_max_nodes });
+            // One node more than a complete snapshot holds, as `observe` does:
+            // a read that fills its budget exactly reports itself truncated
+            // and incomplete, and `do` would then read the window again.
+            const held = if (self.snap) |s| s.nodes.items.len + @intFromBool(!s.truncated) else 0;
+            const budget = @min(max_max_nodes, @max(default_max_nodes, held));
+            // A big read rarely fits the backends' default deadline.
+            const deadline: u32 = if (budget > default_max_nodes) full_read_ms else 0;
+            return self.recapture(gpa, .{ .max_nodes = budget, .deadline_ms = deadline });
         }
 
         /// Reads the focused window into a snapshot the caller has not seen.
@@ -460,10 +470,14 @@ pub fn Engine(comptime P: type) type {
 
         /// The gate for an element action: the element's label for presses
         /// and toggles, the typed text for `set_value` (a "Send to" field is
-        /// not a send button), nothing for focus, expand and scrolling.
+        /// not a send button), nothing for focus and scrolling. Expand and
+        /// collapse are gated like a press unless the element is a real
+        /// disclosure: on an element without expand state the Linux and
+        /// macOS backends fall back to pressing it.
         fn gateAction(self: *Self, c: *Ctx, node: *const dom.Node, action: backend.Action, value: []const u8, confirm: bool, step: StepInfo) E!bool {
             return switch (action) {
-                .focus, .expand, .collapse, .scroll_into_view => false,
+                .focus, .scroll_into_view => false,
+                .expand, .collapse => if (node.actions.expand) false else self.gate(c, node.label(), "", confirm, step),
                 .set_value => self.gate(c, "", value, confirm, step),
                 else => self.gate(c, node.label(), "", confirm, step),
             };
@@ -717,7 +731,7 @@ pub fn Engine(comptime P: type) type {
                     .set => .set_value,
                 };
                 const label = node.label();
-                if ((t.verb == .check and node.states.checked) or (t.verb == .uncheck and !node.states.checked and checkableRole(node.role))) {
+                if ((t.verb == .check and node.states.checked) or (t.verb == .uncheck and !node.states.checked and (checkableRole(node.role) or node.actions.toggle))) {
                     try c.begin(true);
                     try c.field("done", true);
                     try c.field("tier", 1);
@@ -854,21 +868,13 @@ pub fn Engine(comptime P: type) type {
                 },
             };
             const event = ev;
-            if (event == .click and !plan.getBool(o, "confirm")) {
-                // Clicking a destructive element by coordinates is gated too:
-                // the deepest node at the point and its ancestors up to the
-                // first clickable one, so the icon inside a "Delete" button
-                // counts as the button.
-                if (self.snap) |s| {
-                    var at = nodeAt(s, event.click.x, event.click.y);
-                    while (at) |n| : (at = if (n.parent) |p| &s.nodes.items[p] else null) {
-                        if (n.role.isTitled()) break;
-                        const step: StepInfo = .{ .action_name = "click", .id = n.id };
-                        if (try self.gate(c, n.label(), "", false, step)) return false;
-                        if (n.actions.press or n.actions.toggle or n.actions.select) break;
-                    }
-                }
-            }
+            if (!plan.getBool(o, "confirm")) switch (event) {
+                .click => |k| if (try self.gatePoint(c, k.x, k.y, "click")) return false,
+                // A press and release inside one button is a click in every
+                // toolkit, and a drop on "Delete" can delete: both ends count.
+                .drag => |d| if ((try self.gatePoint(c, d.x, d.y, "drag")) or (try self.gatePoint(c, d.to_x, d.to_y, "drag"))) return false,
+                else => {},
+            };
             if (event == .text) {
                 if (try self.gate(c, "", event.text, plan.getBool(o, "confirm"), .{ .action_name = "type", .value = event.text })) return false;
             }
@@ -877,6 +883,23 @@ pub fn Engine(comptime P: type) type {
             try c.begin(true);
             try c.field("delivery", "unverified");
             return c.end();
+        }
+
+        /// Gates a click or drag point on the current snapshot: the deepest
+        /// node at the point and its ancestors up to the first clickable one,
+        /// so the icon inside a "Delete" button counts as the button. Writes
+        /// a `needs_confirmation` reply and returns true when one is
+        /// destructive.
+        fn gatePoint(self: *Self, c: *Ctx, x: i32, y: i32, action_name: []const u8) E!bool {
+            const s = self.snap orelse return false;
+            var at = nodeAt(s, x, y);
+            while (at) |n| : (at = if (n.parent) |p| &s.nodes.items[p] else null) {
+                if (n.role.isTitled()) break;
+                const step: StepInfo = .{ .action_name = action_name, .id = n.id };
+                if (try self.gate(c, n.label(), "", false, step)) return true;
+                if (n.actions.press or n.actions.toggle or n.actions.select) break;
+            }
+            return false;
         }
 
         /// Reads a point, converting fractions to pixels; writes a failure
@@ -911,8 +934,12 @@ pub fn Engine(comptime P: type) type {
             for (steps.?.array.items, 1..) |step, n| {
                 sub.handed_off = false;
                 sub.code = .internal;
-                // `dispatch` checks the emergency stop before every step.
-                const ok = try self.dispatch(&sub, &step.object);
+                // The emergency stop ends the batch before any step, also a
+                // read-only one, so a stop pressed mid-batch is reported.
+                const ok = if (halted.load(.acquire))
+                    try sub.fail(.halted, halted_msg, .{})
+                else
+                    try self.dispatch(&sub, &step.object);
                 // A `do` that needs a model did nothing; later steps may
                 // depend on it.
                 const done = ok and !sub.handed_off;
@@ -1799,4 +1826,96 @@ test "observe: the diff in the act reply" {
         defer testing.allocator.free(act);
         try expectReply(&e, act, &.{"+0 -0 ~0"});
     }
+}
+
+test "expand and collapse are gated unless the element is a disclosure" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    // On a plain button the Linux and macOS backends press instead.
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e3\",\"action\":\"expand\"}", &.{ "\"code\":\"needs_confirmation\"", "\"steps\":[{\"action\":\"expand\",\"id\":\"e3\"}]" });
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e3\",\"action\":\"collapse\"}", &.{"\"code\":\"needs_confirmation\""});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"expand send\"}", &.{"\"code\":\"needs_confirmation\""});
+    try expectLog("");
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e3\",\"action\":\"expand\",\"confirm\":true}", &.{"\"ok\":true"});
+    try expectLog("perform expand \"Send\"\n");
+    // A real disclosure only shows or hides its content.
+    fake.nodes = &.{
+        .{ .role = .window, .name = "Files", .bounds = .{ .w = 800, .h = 600 } },
+        .{ .role = .button, .name = "Delete options", .parent = 0, .depth = 1, .bounds = .{ .x = 10, .y = 10, .w = 40, .h = 20 }, .actions = .{ .press = true, .expand = true } },
+    };
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"expand delete options\"}", &.{ "\"done\":true", "\"action\":\"expand\"" });
+    try expectLog("perform expand \"Delete options\"\n");
+}
+
+test "uncheck leaves an unchecked toggle button alone" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    fake.nodes = &.{
+        .{ .role = .window, .name = "Doc", .bounds = .{ .w = 800, .h = 600 } },
+        .{ .role = .button, .name = "Bold", .parent = 0, .depth = 1, .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .actions = .{ .press = true, .toggle = true } },
+        .{ .role = .menuitem, .name = "Show Toolbar", .parent = 0, .depth = 1, .bounds = .{ .x = 10, .y = 40, .w = 80, .h = 20 }, .actions = .{ .press = true, .toggle = true }, .states = .{ .checked = true } },
+    };
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"uncheck bold\"}", &.{ "\"steps\":[]", "Bold is already off" });
+    try expectLog("");
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"uncheck show toolbar\"}", &.{ "\"action\":\"toggle\"", "Unchecked Show Toolbar" });
+    try expectLog("perform toggle \"Show Toolbar\"\n");
+}
+
+test "a drag that starts or ends on a destructive element is gated" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    // Down and up inside "Send" is a click.
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"drag\",\"x\":215,\"y\":20,\"to_x\":225,\"to_y\":20}", &.{ "\"code\":\"needs_confirmation\"", "\"steps\":[{\"action\":\"drag\",\"id\":\"e3\"}]" });
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"drag\",\"x\":600,\"y\":600,\"to_x\":220,\"to_y\":20}", &.{"\"code\":\"needs_confirmation\""});
+    try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"input\",\"kind\":\"drag\",\"x\":215,\"y\":20,\"to_x\":225,\"to_y\":20}]}", &.{ "\"ok\":false", "\"code\":\"needs_confirmation\"" });
+    try expectLog("");
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"drag\",\"x\":600,\"y\":600,\"to_x\":610,\"to_y\":600}", &.{"\"ok\":true"});
+    try expectLog("input drag 600,600 610,600\n");
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"drag\",\"x\":215,\"y\":20,\"to_x\":225,\"to_y\":20,\"confirm\":true}", &.{"\"ok\":true"});
+    try expectLog("input drag 215,20 225,20\n");
+}
+
+test "a fresh read inside do and find keeps the ids of a big snapshot" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    const n = 601;
+    const big = try testing.allocator.alloc(dom.Node, n);
+    defer testing.allocator.free(big);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |s| testing.allocator.free(s);
+        names.deinit(testing.allocator);
+    }
+    big[0] = .{ .role = .window, .name = "Big", .bounds = .{ .w = 1000, .h = 1000 } };
+    for (big[1..], 1..) |*b, i| {
+        const name = if (i == 10) try testing.allocator.dupe(u8, "Export PDF") else try std.fmt.allocPrint(testing.allocator, "Item {d}", .{i});
+        try names.append(testing.allocator, name);
+        b.* = .{ .role = .button, .name = name, .parent = 0, .depth = 1, .bounds = .{ .x = 1, .y = @intCast(i), .w = 10, .h = 1 }, .actions = .{ .press = true } };
+    }
+    fake.nodes = big;
+    try exec(&e, "{\"op\":\"snapshot\",\"max_nodes\":1000}");
+    const id = e.snap.?.nodes.items[551].id;
+    try testing.expect(id > default_max_nodes);
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\"}", &.{"Pressed Export PDF"});
+    try testing.expectEqual(id, e.snap.?.nodes.items[551].id);
+    try exec(&e, "{\"op\":\"find\",\"query\":\"export pdf\",\"fresh\":true}");
+    try testing.expectEqual(@as(usize, n), e.snap.?.nodes.items.len);
+    // A budget of exactly the nodes held would call the whole window cut.
+    try testing.expect(e.snap.?.complete and !e.snap.?.truncated);
+    try testing.expectEqual(id, e.snap.?.nodes.items[551].id);
+    var buf: [80]u8 = undefined;
+    try expectReply(&e, try std.fmt.bufPrint(&buf, "{{\"op\":\"act\",\"id\":{d},\"action\":\"focus\"}}", .{id}), &.{"\"ok\":true"});
+    fake.clearLog();
+}
+
+test "a stop pressed mid-batch ends it before a read-only step" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    fake.on_perform = &pressStop;
+    defer fake.on_perform = null;
+    try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\"},{\"op\":\"find\",\"query\":\"x\"}]}", &.{ "\"ok\":false", "\"code\":\"halted\"", "step 2: stopped" });
+    try expectLog("perform press \"Export PDF\"\n");
 }

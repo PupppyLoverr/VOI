@@ -1140,7 +1140,9 @@ fn native_snapshot(input: &Value) -> Value {
 
 fn native_direct(action: &str, input: &Value) -> Value {
     show_activity(action, input);
-    let mut reply = glide_native::call_or_fail(&engine_request(action, input));
+    let mut req = engine_request(action, input);
+    ghost_where_input_misses(&mut req, xwayland_input());
+    let mut reply = glide_native::call_or_fail(&req);
     if falls_back(&reply, false) {
         put(&mut reply, "hint", json!(NATIVE_UNAVAILABLE_HINT));
     }
@@ -1151,10 +1153,15 @@ fn native_direct(action: &str, input: &Value) -> Value {
 /// without input of its own: it checks a click target or typed text for
 /// `needs_confirmation` before it reports `unsupported`, and the per-OS path
 /// has no such check.
+///
+/// In a Wayland session engine input is XTest, which may reach only XWayland
+/// windows, so the engine is asked only when it has no input of its own (it
+/// then checks and refuses without posting); otherwise the older daemon
+/// (portal, ydotool) sends the input, without the engine's check.
 fn native_input(input: &Value) -> Value {
     let req = engine_request("input", input);
     let legacy = input_to_legacy(&req);
-    if glide_native::input_available() || glide_native::tree_available() {
+    if ask_engine_for_input(glide_native::input_available(), glide_native::tree_available(), wayland_session()) {
         show_activity(legacy.as_ref().map_or("input", |(a, _)| *a), input);
         let reply = glide_native::call_or_fail(&req);
         if !falls_back(&reply, false) {
@@ -1229,8 +1236,11 @@ fn native_click_text(input: &Value) -> Option<Value> {
         return Some(found);
     }
     let Some(best) = pick_match(&found["matches"]) else {
-        // The older path matches by substring and has no confirmation step.
-        return confirm_gate(needle, input);
+        // The older path matches by substring and has no confirmation step,
+        // so gate every element it could click, not only the needle.
+        return substring_targets(needle, snap["text"].as_str().unwrap_or(""))
+            .iter()
+            .find_map(|name| confirm_gate(name, input));
     };
     let node = best["line"].as_str().and_then(parse_node_line);
     let mut act = json!({"op": "act", "id": best["id"], "action": "press"});
@@ -1265,12 +1275,39 @@ fn native_click_text(input: &Value) -> Option<Value> {
         return Some(out);
     }
     let refused = forced_ghost && matches!(glide_native::code(&reply), "unsupported" | "action_failed");
-    if falls_back(&reply, true) || refused {
+    if refused {
+        // Click the element the engine matched (and gated), not whatever the
+        // older substring matcher would pick.
+        return match node.and_then(|n| n.centre) {
+            Some((x, y)) => {
+                let mut out = with_via(run_legacy("click", &json!({"x": x, "y": y})), "legacy");
+                put(&mut out, "clicked", clicked);
+                Some(out)
+            }
+            None => substring_targets(needle, snap["text"].as_str().unwrap_or(""))
+                .iter()
+                .find_map(|name| confirm_gate(name, input)),
+        };
+    }
+    if falls_back(&reply, true) {
         return None;
     }
     let mut reply = reply;
     put(&mut reply, "clicked", clicked);
     Some(reply)
+}
+
+/// The needle and the name of every element in a snapshot whose name holds
+/// it (case-insensitive): what the older substring click may press.
+fn substring_targets(needle: &str, snap_text: &str) -> Vec<String> {
+    let lower = needle.to_lowercase();
+    let mut out = vec![needle.to_string()];
+    for node in snap_text.lines().filter_map(parse_node_line) {
+        if node.name.to_lowercase().contains(&lower) && !out.contains(&node.name) {
+            out.push(node.name);
+        }
+    }
+    out
 }
 
 /// A `needs_confirmation` reply when `text` names a control that sends,
@@ -1397,6 +1434,12 @@ fn legacy_input_reply(action: &str, input: &Value, reply: Value) -> Value {
 ///
 /// A `rev` from a snapshot reply is passed on, so the engine refuses ids from
 /// an older screen with code `stale` instead of acting on them.
+///
+/// In the `computer_use` tool path `confirm` is advisory: it comes from the
+/// model, and the same tool also offers raw `key`, `type`, `click` and
+/// `applescript`, which no gate covers. The boundary there is the user's
+/// permission for the tool itself. Glide strips a model `confirm`
+/// (view_glide.rs `prepare_action`) and sets it only after the user agrees.
 fn engine_request(action: &str, input: &Value) -> Value {
     let keys: &[&str] = match action {
         "snapshot" => &["max_nodes", "app", "diff", "query"],
@@ -1505,6 +1548,31 @@ fn legacy_to_input(action: &str, input: &Value) -> Option<Value> {
 /// actions keep the older daemon (portal, ydotool) as before.
 fn engine_input_ok() -> bool {
     glide_native::input_available() && !wayland_session()
+}
+
+/// Whether the `input` op goes to the engine (see `native_input`).
+fn ask_engine_for_input(input_ok: bool, tree_ok: bool, wayland: bool) -> bool {
+    if wayland { tree_ok && !input_ok } else { input_ok || tree_ok }
+}
+
+/// True when the engine would post input that may miss the window in front
+/// (XTest into XWayland under a Wayland session).
+fn xwayland_input() -> bool {
+    glide_native::input_available() && wayland_session()
+}
+
+/// Adds `"ghost": true` to an `act` or `do` request that names no mode when
+/// engine input may miss the window in front, so the engine never falls back
+/// to XTest there; the step then reports `unsupported` or `done:false` and
+/// the caller uses the older path.
+fn ghost_where_input_misses(req: &mut Value, xwayland: bool) {
+    if xwayland
+        && matches!(req["op"].as_str(), Some("act" | "do"))
+        && req.get("ghost").is_none()
+        && req.get("live").is_none()
+    {
+        req["ghost"] = json!(true);
+    }
 }
 
 fn wayland_session() -> bool {
@@ -1809,7 +1877,12 @@ pub fn glide_step(act: &Value) -> Result<Value, String> {
         return Ok(reply);
     }
     if ENGINE_OPS.contains(&op) {
-        return glide_native::call(act);
+        let mut req = act.clone();
+        ghost_where_input_misses(&mut req, xwayland_input());
+        return glide_native::call(&req);
+    }
+    if let Some(refusal) = glide_op_refusal(op) {
+        return Ok(refusal);
     }
     let (action, input) = glide_legacy_step(op, act);
     #[cfg(target_os = "macos")]
@@ -1837,6 +1910,23 @@ const MACOS_TOOL_ACTIONS: [&str; 33] = [
     "click", "double_click", "right_click", "middle_click", "move", "drag", "type", "key", "scroll",
     "clipboard_get", "clipboard_set", "pill", "callout", "highlight", "point", "circle", "wait", "hide_overlay", "applescript",
 ];
+
+/// The older Glide ops `glide_step` runs: the legacy prompt's action set.
+/// Glide's model reads untrusted screen text, so the rest of `computer_use`
+/// (`applescript`, `browser`, `window_action`, `clipboard_set`, ...) is not
+/// reachable from it.
+pub const GLIDE_LEGACY_OPS: [&str; 12] = [
+    "open_app", "open_url", "click", "double_click", "right_click", "middle_click", "move", "drag", "scroll", "type",
+    "key", "annotate",
+];
+
+/// The reply for an op `glide_step` does not run.
+fn glide_op_refusal(op: &str) -> Option<Value> {
+    if GLIDE_LEGACY_OPS.contains(&op) {
+        return None;
+    }
+    Some(json!({"ok": false, "code": "unsupported", "error": format!("Glide does not run \"{op}\".")}))
+}
 
 /// Maps an older Glide op onto the `computer_use` action that does the same.
 /// `annotate` becomes `highlight` (a box) or `circle`.
@@ -1973,6 +2063,47 @@ fn longest_string(value: &Value, path: String) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn glide_runs_only_legacy_prompt_ops() {
+        for op in ["applescript", "browser", "window_action", "clipboard_set", "focus_window", "pill", "wait", ""] {
+            let refusal = super::glide_op_refusal(op).expect(op);
+            assert_eq!(refusal["code"], "unsupported");
+        }
+        for op in ["open_app", "open_url", "click", "drag", "type", "key", "scroll", "annotate"] {
+            assert!(super::glide_op_refusal(op).is_none(), "{op}");
+        }
+    }
+
+    #[test]
+    fn wayland_input_avoids_xtest() {
+        // (input, tree, wayland)
+        assert!(super::ask_engine_for_input(true, true, false));
+        assert!(super::ask_engine_for_input(false, true, false));
+        assert!(!super::ask_engine_for_input(true, true, true));
+        assert!(!super::ask_engine_for_input(true, false, true));
+        assert!(super::ask_engine_for_input(false, true, true));
+        let mut act = json!({"op": "act", "id": "e2", "action": "press"});
+        super::ghost_where_input_misses(&mut act, true);
+        assert_eq!(act["ghost"], true);
+        let mut live = json!({"op": "do", "text": "type hi", "live": true});
+        super::ghost_where_input_misses(&mut live, true);
+        assert!(live.get("ghost").is_none());
+        let mut x11 = json!({"op": "do", "text": "type hi"});
+        super::ghost_where_input_misses(&mut x11, false);
+        assert!(x11.get("ghost").is_none());
+        let mut snap = json!({"op": "snapshot"});
+        super::ghost_where_input_misses(&mut snap, true);
+        assert!(snap.get("ghost").is_none());
+    }
+
+    #[test]
+    fn click_text_fallback_gates_what_substring_click_may_press() {
+        let snap = "APP: Mail\n[e1] button \"Account settings\" @10,10 [press]\n[e2] button \"Delete account\" @10,40 [press]\n[e3] link \"Help\" @10,70";
+        let names = super::substring_targets("account", snap);
+        assert_eq!(names, vec!["account", "Account settings", "Delete account"]);
+        assert_eq!(super::substring_targets("help", snap), vec!["help", "Help"]);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

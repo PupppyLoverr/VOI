@@ -39,7 +39,7 @@ Every call to another app is bounded, so a hung app cannot stall the engine:
 | --- | --- |
 | macOS | AX reads time out after 0.25 s, actions after 1 s. A snapshot stops after 3 read timeouts, and one read timeout already makes it incomplete. |
 | Windows | UI Automation connects within 1.5 s and answers a call within 1 s. A window that does not answer the one-call tree read in time is read level by level instead. A window Windows marks as hung (`IsHungAppWindow`) fails at once with `action_failed`. |
-| Linux | AT-SPI calls time out after 0.8 s, bulk D-Bus reads after 2 s. A snapshot fails after the first bulk read that times out. |
+| Linux | AT-SPI calls time out after 0.8 s, bulk D-Bus reads after 2 s. A snapshot fails after the first bulk read that times out, and a window that does not answer at all reads as incomplete, never as an empty complete tree. The wall-clock budget below starts once the window is found. Finding it is not bounded by that budget: an app that times out while the engine scans for the window (newest first) costs its 0.8 s timeouts once, then is skipped for 5 s. An app that answers, however slowly, is not skipped. A snapshot by name that skipped such an app and found nothing fails with `action_failed`, not `not_found`, since the app asked for may be the one not answering. |
 
 A snapshot also has a wall-clock budget: `deadline_ms` from the request, else 250 ms (1 s on macOS, where every element is a separate call). A walk that runs out of it keeps what it has read and reports `"complete": false`. A walk that runs out of its own read budget, which grows with `max_nodes`, also reports `"truncated": true`, so a read with a bigger `max_nodes` can see more. The time budget stops further calls to the app, not the reading of answers already received: elements that came in the one-call tree read (Windows) or the bulk read (Linux) are always walked.
 
@@ -49,7 +49,7 @@ To check a `set_value`, each backend reads the element's value back: `AXValue` o
 
 Every request is one JSON object with an `op`. Every reply is one JSON object with `"ok": true|false`. A failed reply has `"error"` (a short message for the model) and `"code"`: one of `bad_request`, `unsupported`, `permission`, `not_found`, `action_failed`, `blocked`, `needs_confirmation`, `stale`, `halted` or `internal`.
 
-The engine keeps the last snapshot. Element ids (`e12`) refer to it. An id stays the same across snapshots while the element keeps its role, name and position in the tree.
+The engine keeps the last snapshot. Element ids (`e12`) refer to it. An id stays the same across snapshots while the element keeps its role, name and position in the tree. Ids carry over only from the snapshot just before, so the fresh read inside `do` and `find` takes at least as many nodes as the current snapshot holds (up to 2000, with the 1.5 s budget above 300). A later `snapshot` with a smaller `max_nodes` still forgets the ids of the elements it does not reach: they get new ids when read again, and their old ids reply `not_found` (ids are never reused).
 
 ### Revisions
 
@@ -134,7 +134,7 @@ Pruning keeps every node that has an action, a name, a value or a kept descendan
 
 In a diff, each line starts with `+` (added), `-` (removed, id only plus its old role and name) or `~` (changed, the new line). The header line says `DIFF since previous: +3 -1 ~2`. If the app or window changed, the engine sends a full snapshot and sets `"diff": false`.
 
-If the focused app is sensitive (password managers, keychains, the system authentication dialog, or apps listed in `mask_apps`), `text` is only the header plus `MASKED: sensitive app`, and `masked` is true.
+If the focused app is sensitive (password managers, keychains, the system authentication dialog, or apps listed in `mask_apps`), `text` is only the header plus `MASKED: sensitive app`, and `masked` is true. On macOS the app name is the localized one, except that an app whose executable is on the sensitive list (`Keychain Access`, `Passwords`, `SecurityAgent`, ...) is reported by its executable name, so masking does not depend on the system language.
 
 ### `act`
 
@@ -218,7 +218,7 @@ When the best match is good enough but others are within 0.1 of it, the `detail`
 
 A match is never called unique in a window that was read only in part (`complete` false). If only the node budget cut the read short, tier 1 reads the window once more with up to 2000 nodes and a 1.5 s budget. If the read stopped for another reason, or the bigger read is still incomplete, the command goes to the model with a `"detail"` saying so. A `set` whose read-back differs replies `delivery` `unverified` with `verified`, `observed` and a `say` like `Set Title, but it reads Q4`.
 
-Destructive steps return `needs_confirmation` unless `"confirm": true` is set. A step is destructive when its target name or the typed text matches send, delete, remove, pay, buy, purchase, submit order, transfer, erase, format, shut down or sign out.
+Destructive steps return `needs_confirmation` unless `"confirm": true` is set. A step is destructive when its target name or the typed text matches send, delete, remove, pay, buy, purchase, submit order, transfer, erase, format, shut down or sign out. `expand` and `collapse` (in `do` and `act`) are checked like a press unless the element lists `expand`, because the Linux and macOS backends press an element that has no expand state. `uncheck` on an element that is not checked does nothing and says it is already off when the element is a check box, switch or radio button or lists `toggle` (a toggle button or a check menu item).
 
 ### `input`
 
@@ -239,13 +239,27 @@ Coordinates are screen pixels. If both `x` and `y` are within 0..1, they are tre
 
 The reply is `{"ok":true,"delivery":"unverified"}`. `rev` works as for `act`.
 
+A `click`, and both ends of a `drag` (a press and release inside one button is a click, and a drop can delete), are checked against the current snapshot: the deepest element at the point and its ancestors up to the first one that can be pressed, toggled or selected. A destructive one returns `needs_confirmation` unless `"confirm": true` is set. Without a snapshot, or with one older than the screen, the check sees nothing, so it is best effort.
+
 Every event the engine injects carries the tag `0x564F5559` ("VOUY"), so the app can tell its own input from the user's and notice a takeover:
 
 - macOS: the `kCGEventSourceUserData` field (42) of each `CGEvent`. Events come from the engine's own event source, set so that posting does not hold back the user's mouse and keys.
+
+Keyboard layouts (macOS): `key` maps a character to its US ANSI key code, and apps read a shortcut through the active layout, so on AZERTY the ANSI "a" key under Command is Cmd+Q. The engine reads the layout id from the `com.apple.HIToolbox` preference `AppleCurrentKeyboardLayoutInputSourceID` and refuses (`unsupported`) a character key (by its key code, so `minus` and `Mi_nus` alike) under Command, Control or Option unless the layout keeps it on its ANSI key: any key on US, ABC, U.S. Extended, U.S. International PC and Australian; letters and digits only on a short list of QWERTY layouts (British, Spanish, Swedish, Italian Pro, ...). AZERTY, QWERTZ, Dvorak and third-party layouts get no such shortcuts, including the select-all step of the `set_value` input fallback. Remaining limitation: it does not translate keys through the layout (Text Input Sources must run on the main thread on recent macOS, and the engine does not), and when the preference cannot be read at all the ANSI table is used as before.
+
+Screen (macOS): `screen` is the display that holds most of the front window, so `input` and `batch` points on a second display are accepted. With no window it is the main display. On Windows a `show_menu` that `ShowContextMenu` cannot do fails from the element action and goes through the input fallback (right click), which honours `ghost`. The Windows shell refuses any target with a `scheme:` prefix outside http, https, mailto and ms-settings, whatever follows the colon, and any UNC or device path (`\\host\x`, `\\?\`, `\??\UNC\host\x`).
 - Windows: `dwExtraInfo` of each `INPUT`, which a low-level hook sees as `dwExtraInfo` of `MSLLHOOKSTRUCT` and `KBDLLHOOKSTRUCT`.
 - Linux (X11): XTest events cannot carry a tag. They reach other clients as real input.
 
 Each backend exports the value as `input_tag`.
+
+Linux input notes:
+
+- In a Wayland session (`XDG_SESSION_TYPE=wayland` or `WAYLAND_DISPLAY` set) `probe` reports `input` false even when `DISPLAY` is set: XTest through XWayland reaches only X11 clients, so the app uses its portal path instead.
+- Text and keys are typed in the first layout group with CapsLock released: the engine locks group 1 and clears the Lock modifier for the batch, then restores both (xdotool's `--clearmodifiers`). A `key` of CapsLock or Shift Lock is sent as is, so it toggles the lock. Characters the layout lacks go on spare keycodes, which stay mapped for at least 1 s after their last use, since a client translates queued key events with the keymap as it is then. Text with more distinct missing characters than spare keycodes (about 20 under Xorg) pauses 100 ms each time it runs out.
+- Known limitation: node bounds are the AT-SPI screen extents, which GTK reports in logical pixels. With `GDK_SCALE` 2 or more on X11, coordinate input (`input`, live mode, the press and `set_value` input fallback, scroll points) lands at half the intended position. Element actions are not affected. The engine does not yet convert to device pixels.
+- With no AT-SPI window marked active, a focused `snapshot` reads the newest app's shown window only when the window manager's `_NET_ACTIVE_WINDOW` belongs to that app (`_NET_WM_PID`), or when that cannot be checked (no EWMH window manager, a Wayland session). Otherwise it fails with `not_found`, so a terminal or game without accessibility, or a hung app, is never stood in for by another app. A focused window that names no `_NET_WM_PID`, or that has just closed, counts as another app's. Vouy's own window is never the target.
+- `open_app` with a path to a `.desktop` file launches that file (`gio launch <path>`, `unsupported` without gio) and fails with `not_found` when it cannot be read. Desktop ids found in the XDG data dirs go to `gtk-launch <id>`. The launcher runs detached, so a launcher that starts and then fails is not reported.
 
 ### `batch`
 
@@ -259,7 +273,7 @@ Steps are validated together first (`plan.zig`): at most 32 steps, known ops onl
 {"ok":true,"results":[{"ok":true,...},{"ok":true,...}]}
 ```
 
-Before every step the engine checks the emergency stop. Once it is on, the batch ends with code `halted`, even with `continue_on_error` and even if an earlier step failed.
+Before every step, read-only ones too, the engine checks the emergency stop. Once it is on, the batch ends with code `halted`, even with `continue_on_error` and even if an earlier step failed.
 
 ### `halt` and `resume`
 
