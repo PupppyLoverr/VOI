@@ -302,6 +302,7 @@ pub extern "kernel32" fn GetProcAddress(module: HANDLE, name: [*:0]const u8) cal
 pub extern "kernel32" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn QueryFullProcessImageNameW(process: HANDLE, flags: u32, name: [*]u16, size: *u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
 pub extern "kernel32" fn ExpandEnvironmentStringsW(src: [*:0]const u16, dst: [*]u16, size: u32) callconv(.winapi) u32;
 pub extern "kernel32" fn FindFirstFileW(pattern: [*:0]const u16, data: *WIN32_FIND_DATAW) callconv(.winapi) usize;
@@ -325,6 +326,7 @@ pub const Api = struct {
     GetForegroundWindow: *const fn () callconv(.winapi) ?HWND,
     EnumWindows: *const fn (WNDENUMPROC, isize) callconv(.winapi) BOOL,
     IsWindowVisible: *const fn (HWND) callconv(.winapi) BOOL,
+    IsIconic: *const fn (HWND) callconv(.winapi) BOOL,
     GetWindow: *const fn (HWND, u32) callconv(.winapi) ?HWND,
     GetWindowLongW: *const fn (HWND, i32) callconv(.winapi) i32,
     GetWindowTextW: *const fn (HWND, [*]u16, i32) callconv(.winapi) i32,

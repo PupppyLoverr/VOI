@@ -327,6 +327,66 @@ pub fn fileStem(path: []const u8) []const u8 {
     return if (dot == 0) base else base[0..dot];
 }
 
+/// What picking a target needs to know about a top-level window.
+pub const WindowFacts = struct {
+    pid: u32,
+    visible: bool = true,
+    /// Has an owner window (a dialog or popup of another window).
+    owned: bool = false,
+    /// `WS_EX_TOOLWINDOW`: palettes, the taskbar.
+    tool: bool = false,
+    /// DWM hides it: a suspended Store app, another virtual desktop.
+    cloaked: bool = false,
+    /// Minimized.
+    iconic: bool = false,
+    /// Has a non-empty title.
+    titled: bool = true,
+    /// Above the foreground window in z-order: an always-on-top window (a
+    /// picture-in-picture, a pinned tool) the user was not working in.
+    above: bool = false,
+};
+
+/// Whether a request with no `app` reads the foreground window of process
+/// `fg_pid`: not when it is the engine's own (`self_pid`), since Glide runs
+/// in Vouy's window, which is in front while the user types.
+pub fn foregroundIsTarget(fg_pid: u32, self_pid: u32) bool {
+    return fg_pid != self_pid;
+}
+
+/// Whether a window stands in for the engine's own foreground window: a
+/// shown, titled, unowned app window of another process below it in
+/// z-order, as Alt+Tab would list it.
+pub fn standsIn(f: WindowFacts, self_pid: u32) bool {
+    return f.pid != self_pid and !f.above and f.visible and f.titled and
+        !f.owned and !f.tool and !f.cloaked and !f.iconic;
+}
+
+test "the engine's own window is never the target" {
+    const self: u32 = 4242;
+    try std.testing.expect(!foregroundIsTarget(self, self));
+    try std.testing.expect(foregroundIsTarget(7, self));
+    try std.testing.expect(foregroundIsTarget(0, self));
+    try std.testing.expect(!standsIn(.{ .pid = self }, self));
+    try std.testing.expect(standsIn(.{ .pid = 7 }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .visible = false }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .owned = true }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .tool = true }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .cloaked = true }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .iconic = true }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .titled = false }, self));
+    try std.testing.expect(!standsIn(.{ .pid = 7, .above = true }, self));
+    // In z-order the first window below ours that stands in wins: an
+    // always-on-top window and the taskbar above ours, and ours, are passed
+    // over; the minimized one below it is not reached.
+    const z = [_]WindowFacts{ .{ .pid = 5, .above = true }, .{ .pid = 9, .tool = true, .above = true }, .{ .pid = self }, .{ .pid = self, .owned = true }, .{ .pid = 7 }, .{ .pid = 8, .iconic = true } };
+    var pick: ?usize = null;
+    for (z, 0..) |f, i| if (standsIn(f, self)) {
+        pick = i;
+        break;
+    };
+    try std.testing.expectEqual(@as(?usize, 4), pick);
+}
+
 test "control types map to roles" {
     try std.testing.expectEqual(dom.Role.button, controlTypeRole(50000).role);
     try std.testing.expectEqual(dom.Role.textbox, controlTypeRole(50004).role);

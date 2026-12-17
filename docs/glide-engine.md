@@ -261,6 +261,10 @@ Linux input notes:
 - With no AT-SPI window marked active, a focused `snapshot` reads the newest app's shown window only when the window manager's `_NET_ACTIVE_WINDOW` belongs to that app (`_NET_WM_PID`), or when that cannot be checked (no EWMH window manager, a Wayland session). Otherwise it fails with `not_found`, so a terminal or game without accessibility, or a hung app, is never stood in for by another app. A focused window that names no `_NET_WM_PID`, or that has just closed, counts as another app's. Vouy's own window is never the target.
 - `open_app` with a path to a `.desktop` file launches that file (`gio launch <path>`, `unsupported` without gio) and fails with `not_found` when it cannot be read. Desktop ids found in the XDG data dirs go to `gtk-launch <id>`. The launcher runs detached, so a launcher that starts and then fails is not reported.
 
+Windows notes:
+
+- A `snapshot` with no `app` reads the foreground window (`GetForegroundWindow`), unless that window belongs to the engine's own process (`GetWindowThreadProcessId` equals `GetCurrentProcessId`): Glide runs in Vouy's window, which is in front while the user types. Then it reads the first window below it in z-order (`EnumWindows` order) that belongs to another process and is visible, titled, unowned, not minimized, not cloaked and not a tool window, the window Alt+Tab would switch to. Always-on-top windows above Vouy's (a picture-in-picture, a pinned tool) are passed over. With no such window, or no foreground window at all (a secure desktop), it fails with `not_found`. Vouy's own window is never the target of a focused `snapshot`. A request with `app` picks its window by name as before.
+
 ### `batch`
 
 ```json

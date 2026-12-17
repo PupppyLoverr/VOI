@@ -162,7 +162,7 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) Error!void {
     const u = try uia();
     const dpi = dpiAware();
     defer dpiRestore(dpi);
-    const hwnd = (if (opts.app.len > 0) findWindow(opts.app) else w.api.GetForegroundWindow()) orelse return error.NotFound;
+    const hwnd = (if (opts.app.len > 0) findWindow(opts.app) else frontWindow()) orelse return error.NotFound;
     if (hung(hwnd)) return error.ActionFailed;
     var req = if (opts.max_nodes <= shallow_max_nodes) u.shallow else u.deep;
     const root = elementOf(u.a, hwnd, req) catch |e| blk: {
@@ -576,6 +576,54 @@ fn findWindow(app: []const u8) ?w.HWND {
     var s: Search = .{ .needle = app };
     _ = w.api.EnumWindows(Search.each, @bitCast(@intFromPtr(&s)));
     return s.best;
+}
+
+/// The window a request with no `app` reads: the foreground window, unless
+/// it is the engine's own (Glide runs in Vouy's window, which is in front
+/// while the user types). Then it is the frontmost app window of another
+/// process below it in z-order (EnumWindows order), or none. Always-on-top
+/// windows above it are passed over.
+fn frontWindow() ?w.HWND {
+    const fg = w.api.GetForegroundWindow() orelse return null;
+    const self = w.GetCurrentProcessId();
+    var fg_pid: u32 = 0;
+    _ = w.api.GetWindowThreadProcessId(fg, &fg_pid);
+    if (tables.foregroundIsTarget(fg_pid, self)) return fg;
+    const Search = struct {
+        self: u32,
+        fg: w.HWND,
+        /// Set once the enumeration has passed the foreground window.
+        below: bool = false,
+        found: ?w.HWND = null,
+
+        fn each(hwnd: w.HWND, lparam: isize) callconv(.winapi) w.BOOL {
+            const s: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (hwnd == s.fg) {
+                s.below = true;
+                return 1;
+            }
+            var pid: u32 = 0;
+            _ = w.api.GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == s.self) return 1;
+            var title: [2]u16 = undefined;
+            const facts: tables.WindowFacts = .{
+                .pid = pid,
+                .visible = w.api.IsWindowVisible(hwnd) != 0,
+                .owned = w.api.GetWindow(hwnd, w.GW_OWNER) != null,
+                .tool = @as(u32, @bitCast(w.api.GetWindowLongW(hwnd, w.GWL_EXSTYLE))) & w.WS_EX_TOOLWINDOW != 0,
+                .cloaked = cloaked(hwnd),
+                .iconic = w.api.IsIconic(hwnd) != 0,
+                .titled = w.api.GetWindowTextW(hwnd, &title, title.len) > 0,
+                .above = !s.below,
+            };
+            if (!tables.standsIn(facts, s.self)) return 1;
+            s.found = hwnd;
+            return 0;
+        }
+    };
+    var s: Search = .{ .self = self, .fg = fg };
+    _ = w.api.EnumWindows(Search.each, @bitCast(@intFromPtr(&s)));
+    return s.found;
 }
 
 /// ValuePattern.CurrentValue as UTF-8, to check a `set_value`; null when the
