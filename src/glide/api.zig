@@ -664,8 +664,9 @@ pub fn Engine(comptime P: type) type {
                     return tierZero(c, false, &.{.{ .action = "scroll", .dx = sc.dx, .dy = sc.dy }}, try say(c, "Scrolled {s}", .{dir}));
                 },
                 .key => |k| {
-                    if (!try send(c, .{ .key = .{ .key = k.key, .mods = k.mods } }, "key")) return false;
                     const combo = try comboText(c.a, k);
+                    if (!confirm and try self.gateEnter(c, k.key, combo)) return false;
+                    if (!try send(c, .{ .key = .{ .key = k.key, .mods = k.mods } }, "key")) return false;
                     return tierZero(c, false, &.{.{ .action = "key", .text = combo }}, try say(c, "Pressed {s}", .{combo}));
                 },
                 .type_text => |t| {
@@ -873,6 +874,7 @@ pub fn Engine(comptime P: type) type {
                 // A press and release inside one button is a click in every
                 // toolkit, and a drop on "Delete" can delete: both ends count.
                 .drag => |d| if ((try self.gatePoint(c, d.x, d.y, "drag")) or (try self.gatePoint(c, d.to_x, d.to_y, "drag"))) return false,
+                .key => |k| if (try self.gateEnter(c, k.key, plan.getStr(o, "combo").?)) return false,
                 else => {},
             };
             if (event == .text) {
@@ -898,6 +900,32 @@ pub fn Engine(comptime P: type) type {
                 const step: StepInfo = .{ .action_name = action_name, .id = n.id };
                 if (try self.gate(c, n.label(), "", false, step)) return true;
                 if (n.actions.press or n.actions.toggle or n.actions.select) break;
+            }
+            return false;
+        }
+
+        /// Gates Enter and Return. Enter presses the focused element, and in
+        /// a text field it submits what was typed, as the form's default
+        /// button would: "Send" beside a message box, "Delete" in a dialog
+        /// that asks for a name. Judged on a fresh read of the front window
+        /// (focus moves without the engine), kept apart from the current
+        /// snapshot so no id changes; on the current snapshot when that read
+        /// fails, and let through when there is neither. Writes a
+        /// `needs_confirmation` reply and returns true when it gates.
+        fn gateEnter(self: *Self, c: *Ctx, key: backend.Key, combo: []const u8) E!bool {
+            if (!self.confirm_destructive or !std.ascii.eqlIgnoreCase(key, "enter")) return false;
+            const tmp: ?*dom.Snapshot = self.capture(c.gpa, .{}) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null;
+            defer if (tmp) |t| dropSnapshot(c.gpa, t);
+            const s = tmp orelse self.snap orelse return false;
+            const step: StepInfo = .{ .action_name = "key", .value = combo };
+            const f = enterTarget(s) orelse return false;
+            if (try self.gate(c, f.node.label(), "", false, step)) return true;
+            if (!f.field) return false;
+            for (s.nodes.items, 0..) |*n, i| {
+                if (!n.kept() or !n.actions.press or n.states.disabled or i == f.index) continue;
+                const inside = if (f.box) |box| within(s, n, box) else false;
+                if (!inside and !beside(f.node.bounds, n.bounds)) continue;
+                if (try self.gate(c, n.label(), "", false, step)) return true;
             }
             return false;
         }
@@ -1086,6 +1114,54 @@ fn comboText(a: Allocator, k: phrase.Combo) E![]const u8 {
 
 fn checkableRole(r: dom.Role) bool {
     return r == .checkbox or r == .switch_ or r == .radio;
+}
+
+/// What Enter acts on: the deepest focused node and, when it is a text
+/// field, the container whose buttons Enter can submit through. That is the
+/// field's nearest dialog, group or toolbar; a field that sits straight in a
+/// window or page has none, so a search box does not answer for every button
+/// on the page. Unnamed groups are pruned from snapshots, so buttons right
+/// beside the field count too (`beside`).
+const EnterTarget = struct { node: *const dom.Node, index: usize, field: bool, box: ?u32 };
+
+fn enterTarget(s: *const dom.Snapshot) ?EnterTarget {
+    var best: ?usize = null;
+    for (s.nodes.items, 0..) |*n, i| {
+        if (!n.kept() or !n.states.focused or n.role == .window) continue;
+        if (best == null or n.depth >= s.nodes.items[best.?].depth) best = i;
+    }
+    const i = best orelse return null;
+    const node = &s.nodes.items[i];
+    const field = node.states.editable or node.role == .textbox or node.role == .combobox;
+    if (!field) return .{ .node = node, .index = i, .field = false, .box = null };
+    var at = node.parent;
+    while (at) |p| : (at = s.nodes.items[p].parent) {
+        switch (s.nodes.items[p].role) {
+            .dialog, .group, .toolbar => return .{ .node = node, .index = i, .field = true, .box = p },
+            .window, .document, .webarea => break,
+            else => {},
+        }
+    }
+    return .{ .node = node, .index = i, .field = true, .box = null };
+}
+
+/// True when the centre of `b` lies within one field height (at least 48
+/// px) of the field: the send button inside or next to a message box.
+fn beside(field: dom.Rect, b: dom.Rect) bool {
+    if (field.isEmpty() or b.isEmpty()) return false;
+    const pad: i64 = @max(@as(i64, field.h), 48);
+    const fx: i64 = field.x;
+    const fy: i64 = field.y;
+    const bx: i64 = b.centerX();
+    const by: i64 = b.centerY();
+    return bx >= fx - pad and bx <= fx + field.w + pad and by >= fy - pad and by <= fy + field.h + pad;
+}
+
+/// True when `n` sits inside the node at index `box`.
+fn within(s: *const dom.Snapshot, n: *const dom.Node, box: u32) bool {
+    var at = n.parent;
+    while (at) |p| : (at = s.nodes.items[p].parent) if (p == box) return true;
+    return false;
 }
 
 /// The deepest kept node whose bounds contain the point.
@@ -1319,6 +1395,44 @@ test "act: element first, input fallback, ghost and live" {
     fake.stale_old_handles = false;
     fake.action_errors.set(.press, error.PermissionDenied);
     try expectReply(&e, "{\"op\":\"act\",\"id\":\"e2\",\"action\":\"press\"}", &.{"\"code\":\"permission\""});
+}
+
+test "enter asks first when it would submit through a destructive button" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    const chat = [_]dom.Node{
+        .{ .role = .window, .name = "Chat", .bounds = .{ .x = 0, .y = 0, .w = 1000, .h = 800 } },
+        .{ .role = .textbox, .name = "Search", .parent = 0, .depth = 1, .bounds = .{ .x = 10, .y = 10, .w = 200, .h = 24 }, .actions = .{ .set_value = true, .focus = true }, .states = .{ .editable = true } },
+        .{ .role = .button, .name = "Delete chat", .parent = 0, .depth = 1, .bounds = .{ .x = 900, .y = 10, .w = 60, .h = 24 }, .actions = .{ .press = true } },
+        .{ .role = .group, .parent = 0, .depth = 1 },
+        .{ .role = .textbox, .name = "Message", .parent = 3, .depth = 2, .bounds = .{ .x = 100, .y = 700, .w = 600, .h = 40 }, .actions = .{ .set_value = true, .focus = true }, .states = .{ .focused = true, .editable = true } },
+        .{ .role = .button, .name = "Send", .parent = 3, .depth = 2, .bounds = .{ .x = 710, .y = 705, .w = 40, .h = 30 }, .actions = .{ .press = true } },
+    };
+    fake.nodes = &chat;
+    try exec(&e, "{\"op\":\"snapshot\"}");
+    // The unnamed group is pruned; "Send" counts because it sits beside the field.
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\"}", &.{ "\"code\":\"needs_confirmation\"", "\\\"Send\\\" sends a message", "\"action\":\"key\"" });
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"press return\"}", &.{"\"code\":\"needs_confirmation\""});
+    try expectLog("");
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\",\"confirm\":true}", &.{"\"ok\":true"});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"press enter\",\"confirm\":true}", &.{"\"done\":true"});
+    fake.clearLog();
+    // Other keys, and Enter in a field far from any destructive button, go through.
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"tab\"}", &.{"\"ok\":true"});
+    var search = chat;
+    search[4].states.focused = false;
+    search[1].states.focused = true;
+    fake.nodes = &search;
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\"}", &.{"\"ok\":true"});
+    // A focused destructive button is what Enter presses.
+    var button = chat;
+    button[4].states.focused = false;
+    button[2].states.focused = true;
+    fake.nodes = &button;
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\"}", &.{ "\"code\":\"needs_confirmation\"", "Delete chat" });
+    // With confirmation turned off, Enter is never gated.
+    try exec(&e, "{\"op\":\"config\",\"confirm_destructive\":false}");
+    try expectReply(&e, "{\"op\":\"input\",\"kind\":\"key\",\"combo\":\"enter\"}", &.{"\"ok\":true"});
 }
 
 test "destructive actions need confirmation" {

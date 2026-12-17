@@ -118,11 +118,11 @@ Phase 1 and most of phase 1b are built on this branch.
 
 | Part | State | Evidence |
 | --- | --- | --- |
-| Engine core (`src/glide/`) | Built | `zig build glide-test`: 92 pass, 1 live test skipped by default. Fuzzed requests: no panics. |
+| Engine core (`src/glide/`) | Built | `zig build glide-test`: 93 pass, 1 live test skipped by default. Fuzzed requests: no panics. |
 | Linux backend (AT-SPI + XTest) | Built and run | Live test under Xvfb with AT-SPI against `gtk3-widget-factory`: first capture of 148 elements in 40 ms, repeat captures 19 to 28 ms, element actions under 1 ms to send, a hung app fails after about 2 s. |
 | macOS backend (AX + CGEvent) | Built, compile-checked only | `zig build glide-check` for aarch64-macos and x86_64-macos. Not yet run on a Mac. |
 | Windows backend (UIA + SendInput) | Built, compile-checked only | `zig build glide-check` for x86_64-windows-gnu and aarch64-windows-gnu. Not yet run on Windows. Capture skips Vouy's own windows, so actions reach the app the user was in. |
-| Size | 302,072 bytes | `libvouy_glide.a`, ReleaseSmall, Linux x86-64. |
+| Size | 303,936 bytes | `libvouy_glide.a`, ReleaseSmall, Linux x86-64. |
 | `computer_use` on the engine | Built | `cargo test`: 149 pass. Old actions try the engine first and fall back to the old helpers. |
 | Glide panel loop | Built and run | Under Xvfb, "click Menu" in the Glide panel read `gtk3-widget-factory` (114 elements, 37 ms) and pressed the button at tier 1 in 44 to 47 ms, with no model call; "scroll down" ran at tier 0 in under 1 ms ([screenshot](../research/glide-e2e-tier1.png)). "click Page 2" was refused at tier 1 because five elements match; the reply names all five by id so the model can pick one. |
 | Phase 1b hardening | Built | The emergency stop is wired to Stop, the HUD and double Esc. Snapshot revisions with `stale` refusal, capture deadlines with a `complete` flag, `delivery` and read-back in replies, the `halt` latch, tagged input on macOS and Windows, the macOS Screen Recording probe, UIA timeouts. |
@@ -137,7 +137,8 @@ Known limits:
 - In the coding agent's `computer_use` tool, `confirm` is advisory: the model is told to ask the user first, but no host prompt enforces it. Glide itself strips a model's `confirm`.
 - A confirmed Glide step is resumed by re-running the phrase, not the exact gated element.
 - Voice: Glide ignores what it hears for 300 ms after it stops speaking, so its own confirmation is not taken as the answer.
-- Still to build: the event-driven settle after acting, Cmd shortcuts as AXPress on menu items, and confirmation for Enter and Return keys.
+- Enter and Return ask first when they would submit through a destructive button (the focused one, or one in or beside the focused field's group). This judges by labels and position, so it is best effort.
+- Still to build: the event-driven settle after acting, and Cmd shortcuts as AXPress on menu items.
 
 The "10 times faster" claim still waits for the phase 3 bench.
 

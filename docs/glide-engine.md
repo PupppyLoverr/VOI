@@ -241,6 +241,8 @@ The reply is `{"ok":true,"delivery":"unverified"}`. `rev` works as for `act`.
 
 A `click`, and both ends of a `drag` (a press and release inside one button is a click, and a drop can delete), are checked against the current snapshot: the deepest element at the point and its ancestors up to the first one that can be pressed, toggled or selected. A destructive one returns `needs_confirmation` unless `"confirm": true` is set. Without a snapshot, or with one older than the screen, the check sees nothing, so it is best effort.
 
+Enter and Return (with any modifiers, from `input` or a tier 0 `do` such as `press enter`) are checked on a fresh read of the front window, kept apart from the current snapshot so no id changes. Enter needs confirmation when the focused element is destructive, or when the focused element is a text field and a destructive button sits in its nearest dialog, group or toolbar, or right beside it (its centre within one field height, at least 48 px, of the field). A search box at the top of a window does not answer for a "Delete" button elsewhere on the page. When the fresh read fails the current snapshot is used, and without either Enter goes through. The read makes a gated Enter cost one capture (tens of milliseconds) rather than under 1 ms.
+
 Every event the engine injects carries the tag `0x564F5559` ("VOUY"), so the app can tell its own input from the user's and notice a takeover:
 
 - macOS: the `kCGEventSourceUserData` field (42) of each `CGEvent`. Events come from the engine's own event source, set so that posting does not hold back the user's mouse and keys.
