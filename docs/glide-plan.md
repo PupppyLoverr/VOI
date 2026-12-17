@@ -130,7 +130,7 @@ Every phase in the table above is built on this branch. What has run, and where,
 | Browser pages (CDP) | Built and run | Chromium under Xvfb: page read 0.9 to 4.6 ms, press 1.6 to 3.1 ms. Glide checks the port belongs to the window's own process before it sends anything. See [glide-engine.md](glide-engine.md). |
 | `vouy glide mcp` | Built and run | Over stdio: `find` 0.8 to 1.5 ms, `act` 0.4 to 4 ms; `halt` answered in 0.33 ms, also mid-batch. Stop in Vouy halts it through `~/.vouy/glide/stop`. |
 | Replay bench | Built and run | `zig build glide-bench` and `scripts/glide-bench.sh`. In the latest live run every local step met the 100 ms first-action target at p95: tier 1 about 26 ms p50, tier 0 under 13 ms. With settle on and the machine loaded, one run of "click Menu" reached 109.5 ms at p95; run alone it was 52.1 ms. See [glide-bench.md](glide-bench.md). |
-| Glide UI | Built and run on Linux | The capsule (mark, status pill, Stop), the panel, confirmation and Ghost cards, and the `/ @ #` popover. `cargo test`: 260 pass, 0 fail, 10 ignored. Screenshots: [idle](../research/glide-ui-idle.png), [acting](../research/glide-ui-acting.png), [acting, light](../research/glide-ui-acting-light.png), [confirm](../research/glide-ui-confirm.png), [Ghost](../research/glide-ui-ghost.png), [slash](../research/glide-ui-slash.png). The macOS capsule is Swift and was not compiled here. |
+| Glide UI | Built and run on Linux | The capsule (mark, status pill, Stop), the panel, confirmation and Ghost cards, and the `/ @ #` popover. `cargo test`: 261 pass, 0 fail, 10 ignored. Screenshots: [idle](../research/glide-ui-idle.png), [acting](../research/glide-ui-acting.png), [acting, light](../research/glide-ui-acting-light.png), [confirm](../research/glide-ui-confirm.png), [Ghost](../research/glide-ui-ghost.png), [slash](../research/glide-ui-slash.png). The macOS capsule is Swift and was not compiled here. |
 | On-device voice | Built and run on Linux | sherpa-onnx loaded at run time: Piper speech, Moonshine tiny speech to text, Silero voice detection. 219 MB download, 253 MB on disk, peak memory 360 to 382 MB. First audio 47 to 251 ms; about 4 s of speech transcribed in 246 to 568 ms. Windows audio is compile-checked only. |
 | Remote spaces | Built and run on loopback | `POST /api/glide` on a paired `vouy serve` host: snapshot 29 to 64 ms, Ghost click 18 to 63 ms. Stop reaches every host. |
 | Shortcuts (macros) | Built | A step sequence becomes a shortcut after two successful runs, or by `/record`. Replay resumes a gated step on the exact element. |
@@ -144,7 +144,7 @@ Known limits:
 - Wayland input has run only against a fake portal.
 - Ghost input is not available on Linux: there is no public per-app input API. Ghost there uses element actions only, and refuses what needs raw input.
 - Tier 2 streaming from a local Ollama model is built but not measured live.
-- On X11 the capsule window takes clicks across its whole rectangle, and it can cover the app's error toast.
+- The capsule can cover the top of Vouy's own window, such as its error toast. On X11 only the pill takes clicks; the mark and the margins let them through. Windows has no such input region yet.
 - Enter and Return ask first when they would submit through a destructive button. This judges by labels and position, so it is best effort.
 - Voice: speech heard within 300 ms after Glide stops talking is treated as its own echo.
 

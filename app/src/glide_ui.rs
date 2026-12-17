@@ -5,10 +5,12 @@
 //!
 //! Rendering only. The Glide loop in `view_glide.rs` owns the logic.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement, Pixels,
     Render, SharedString, Styled, Subscription, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, actions, div, point, prelude::*, px, size, svg,
 };
@@ -435,7 +437,8 @@ pub struct CapsuleData {
 }
 
 /// The status capsule body: the floating mark above a pill with the task
-/// and a round Stop button.
+/// and a round Stop button. The pill stays the last child: the capsule
+/// window takes its input shape from it.
 pub fn capsule_body(
     data: &CapsuleData,
     t: &Theme,
@@ -509,13 +512,23 @@ pub const CAPSULE_H: f32 = 128.;
 /// The small always-on-top window that holds the capsule.
 pub struct GlideCapsule {
     app: WeakEntity<VouyApp>,
+    /// Only the pill takes pointer input; see [`CapsuleShape`].
+    shape: Rc<RefCell<CapsuleShape>>,
     _watch: Subscription,
+    _visible: Subscription,
 }
 
 impl GlideCapsule {
-    fn new(app: Entity<VouyApp>, cx: &mut Context<Self>) -> Self {
+    fn new(app: Entity<VouyApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let watch = cx.observe(&app, |_, _, cx| cx.notify());
-        Self { app: app.downgrade(), _watch: watch }
+        let shape = Rc::new(RefCell::new(CapsuleShape::default()));
+        // The first frame is drawn before the window is mapped; set the
+        // shape once it is.
+        let visible = window.observe_window_visibility({
+            let shape = shape.clone();
+            move |_, window, _| shape.borrow_mut().sync(window)
+        });
+        Self { app: app.downgrade(), shape, _watch: watch, _visible: visible }
     }
 }
 
@@ -532,13 +545,172 @@ impl Render for GlideCapsule {
         let app = self.app.clone();
         // A window of its own, so it sets Vouy's font like the main window.
         let font = gpui::Font { fallbacks: Some(crate::assets::emoji_fallbacks()), ..gpui::font("Geist") };
+        let shape = self.shape.clone();
         div().size_full().font(font).children(data.map(|data| {
             capsule_body(&data, &t, moving, move |_, _, cx| {
                 if let Some(app) = app.upgrade() {
                     app.update(cx, |app, cx| app.cancel_glide_request(cx));
                 }
             })
+            // The pill is the body's last child.
+            .on_children_prepainted(move |children, window, _| {
+                let mut shape = shape.borrow_mut();
+                shape.want = children.last().and_then(|pill| device_rect(*pill, window.scale_factor()));
+                shape.sync(window);
+            })
         }))
+    }
+}
+
+/// A rectangle in device pixels, relative to the window, as X wants it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRect {
+    pub x: i16,
+    pub y: i16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// `bounds` (logical px) in device pixels, rounded outward so all of it is
+/// covered. None for an empty rectangle or a bad scale.
+pub fn device_rect(bounds: Bounds<Pixels>, scale: f32) -> Option<DeviceRect> {
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let x0 = (f32::from(bounds.origin.x) * scale).floor();
+    let y0 = (f32::from(bounds.origin.y) * scale).floor();
+    let x1 = (f32::from(bounds.origin.x + bounds.size.width) * scale).ceil();
+    let y1 = (f32::from(bounds.origin.y + bounds.size.height) * scale).ceil();
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let clamp_xy = |v: f32| v.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let (x, y) = (clamp_xy(x0), clamp_xy(y0));
+    let clamp_wh = |lo: i16, hi: f32| (hi - lo as f32).clamp(0., u16::MAX as f32) as u16;
+    Some(DeviceRect { x, y, w: clamp_wh(x, x1), h: clamp_wh(y, y1) })
+}
+
+/// The capsule window's input region. Its transparent parts (the mark above
+/// the pill, the margins and the shadow) let clicks through, to the user's
+/// apps and to Glide's own Live clicks. X11 only; elsewhere a no-op.
+#[derive(Default)]
+struct CapsuleShape {
+    /// The pill, from the last layout.
+    want: Option<DeviceRect>,
+    /// What was last given to X (or tried).
+    applied: Option<DeviceRect>,
+}
+
+impl CapsuleShape {
+    /// Sets the input shape to `want` once the window is mapped, and again
+    /// only when `want` changes.
+    fn sync(&mut self, window: &Window) {
+        let Some(want) = self.want else { return };
+        if self.applied == Some(want) || !window.is_visible() {
+            return;
+        }
+        // Counted as done even when it fails, so no frame retries it.
+        self.applied = Some(want);
+        #[cfg(target_os = "linux")]
+        x11_shape::set_input_rect(window, want);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11_shape {
+    //! The X SHAPE extension's input region, through libX11 and libXext
+    //! loaded at run time. Nothing happens on Wayland or without the
+    //! libraries.
+
+    use std::ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void};
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    use super::DeviceRect;
+    use crate::voice_local::ffi::{open_library, symbol};
+
+    #[repr(C)]
+    struct XRectangle {
+        x: c_short,
+        y: c_short,
+        width: c_ushort,
+        height: c_ushort,
+    }
+
+    type Display = c_void;
+    type ErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int>;
+
+    const SHAPE_SET: c_int = 0;
+    const SHAPE_INPUT: c_int = 2;
+    const UNSORTED: c_int = 0;
+
+    struct Xlib {
+        open_display: unsafe extern "C" fn(*const c_char) -> *mut Display,
+        close_display: unsafe extern "C" fn(*mut Display) -> c_int,
+        sync: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+        set_error_handler: unsafe extern "C" fn(ErrorHandler) -> ErrorHandler,
+        shape_query_extension: unsafe extern "C" fn(*mut Display, *mut c_int, *mut c_int) -> c_int,
+        shape_combine_rectangles:
+            unsafe extern "C" fn(*mut Display, c_ulong, c_int, c_int, c_int, *const XRectangle, c_int, c_int, c_int),
+    }
+
+    fn xlib() -> Option<&'static Xlib> {
+        static XLIB: OnceLock<Option<Xlib>> = OnceLock::new();
+        XLIB.get_or_init(|| {
+            let x11 = open_library(Path::new("libX11.so.6"), false).ok()?;
+            let xext = open_library(Path::new("libXext.so.6"), false).ok()?;
+            // SAFETY: each symbol is the libX11/libXext function of that name,
+            // with the C signature declared above. The libraries stay loaded.
+            unsafe {
+                Some(Xlib {
+                    open_display: std::mem::transmute(symbol(x11, "XOpenDisplay").ok()?),
+                    close_display: std::mem::transmute(symbol(x11, "XCloseDisplay").ok()?),
+                    sync: std::mem::transmute(symbol(x11, "XSync").ok()?),
+                    set_error_handler: std::mem::transmute(symbol(x11, "XSetErrorHandler").ok()?),
+                    shape_query_extension: std::mem::transmute(symbol(xext, "XShapeQueryExtension").ok()?),
+                    shape_combine_rectangles: std::mem::transmute(symbol(xext, "XShapeCombineRectangles").ok()?),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    /// Xlib's default handler exits the process; a failed request here only
+    /// means the shape stays as it was.
+    unsafe extern "C" fn ignore_error(_: *mut Display, _: *mut c_void) -> c_int {
+        0
+    }
+
+    /// Limits `window`'s pointer input to `rect`. Does nothing unless the
+    /// window is an X11 one and libX11/libXext load.
+    pub fn set_input_rect(window: &gpui::Window, rect: DeviceRect) {
+        let xid: c_ulong = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Xcb(h)) => c_ulong::from(h.window.get()),
+            Ok(RawWindowHandle::Xlib(h)) => h.window,
+            _ => return,
+        };
+        let Some(x) = xlib() else { return };
+        let r = XRectangle { x: rect.x, y: rect.y, width: rect.w, height: rect.h };
+        // SAFETY: plain Xlib calls on a connection of our own, closed before
+        // returning; `r` outlives the call that reads it.
+        unsafe {
+            let dpy = (x.open_display)(std::ptr::null());
+            if dpy.is_null() {
+                return;
+            }
+            let (mut ev, mut err) = (0, 0);
+            if (x.shape_query_extension)(dpy, &mut ev, &mut err) != 0 {
+                // XSync, not just XFlush, so any error arrives while ours is
+                // the handler.
+                let prev = (x.set_error_handler)(Some(ignore_error));
+                (x.shape_combine_rectangles)(dpy, xid, SHAPE_INPUT, 0, 0, &r, 1, SHAPE_SET, UNSORTED);
+                (x.sync)(dpy, 0);
+                (x.set_error_handler)(prev);
+            }
+            (x.close_display)(dpy);
+        }
     }
 }
 
@@ -595,7 +767,7 @@ fn open_capsule(app: Entity<VouyApp>, cx: &mut App) -> Option<gpui::Task<anyhow:
             window_decorations: if cfg!(target_os = "linux") { Some(gpui::WindowDecorations::Client) } else { None },
             ..Default::default()
         },
-        move |_, cx| cx.new(|cx| GlideCapsule::new(app, cx)),
+        move |window, cx| cx.new(|cx| GlideCapsule::new(app, window, cx)),
     )
     .into()
 }
@@ -1247,6 +1419,24 @@ mod tests {
         assert!(CAPSULE_H >= content + 22., "{CAPSULE_H} < {}", content + 22.);
         assert_eq!(sentence_case("model"), "Model");
         assert_eq!(sentence_case(""), "");
+    }
+
+    #[test]
+    fn capsule_input_rect_rounds_outward_to_device_pixels() {
+        let b = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let r = |x, y, w, h| Some(DeviceRect { x, y, w, h });
+        // Whole pixels at 1x stay as they are.
+        assert_eq!(device_rect(b(40., 58., 280., 44.), 1.), r(40, 58, 280, 44));
+        // Fractions grow the rectangle: left/top down, right/bottom up.
+        assert_eq!(device_rect(b(10.3, 20.6, 100.2, 44.), 1.), r(10, 20, 101, 45));
+        assert_eq!(device_rect(b(40., 58., 280., 44.), 2.), r(80, 116, 560, 88));
+        // 1.25x: 33.4..383.4 -> 33..384, 72.5..127.5 -> 72..128.
+        assert_eq!(device_rect(b(26.72, 58., 280., 44.), 1.25), r(33, 72, 351, 56));
+        assert_eq!(device_rect(b(-0.5, 0., 10., 10.), 1.), r(-1, 0, 11, 10));
+        // Nothing to set for an empty pill or a bad scale.
+        assert_eq!(device_rect(b(10., 10., 0., 44.), 1.), None);
+        assert_eq!(device_rect(b(10., 10., 100., 44.), 0.), None);
+        assert_eq!(device_rect(b(10., 10., 100., 44.), f32::NAN), None);
     }
 
     #[test]
