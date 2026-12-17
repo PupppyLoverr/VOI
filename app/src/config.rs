@@ -875,6 +875,32 @@ pub fn set_glide_beta_enabled(v: bool) {
     let _ = crate::db::set_pref("beta_glide", json!(v));
 }
 
+/// When Glide may send a screenshot to the model: "auto" (only when the
+/// Desktop DOM is sparse or the user asks a visual question), "always" or
+/// "never".
+pub fn glide_vision() -> &'static str {
+    match crate::db::pref("glide_vision").as_ref().and_then(|v| v.as_str()) {
+        Some("always") => "always",
+        Some("never") => "never",
+        _ => "auto",
+    }
+}
+
+pub fn set_glide_vision(v: &str) {
+    let v = if matches!(v, "always" | "never") { v } else { "auto" };
+    let _ = crate::db::set_pref("glide_vision", json!(v));
+}
+
+/// Ghost mode acts on elements only and never moves the pointer. Off means
+/// Live mode (synthetic input), the default.
+pub fn glide_ghost_mode() -> bool {
+    crate::db::pref("glide_ghost").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn set_glide_ghost_mode(v: bool) {
+    let _ = crate::db::set_pref("glide_ghost", json!(v));
+}
+
 pub fn trivial_fast_path_enabled() -> bool {
     crate::db::pref("trivial_fast_path").and_then(|v| v.as_bool()).unwrap_or(true)
 }

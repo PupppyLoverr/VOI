@@ -5,24 +5,72 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
-private func blueSweep(_ bounds: CGRect, vertical: Bool = false) -> CAGradientLayer {
-    let wave = CAGradientLayer()
-    wave.frame = bounds
-    wave.startPoint = .zero
-    wave.endPoint = CGPoint(x: vertical ? 0 : 1, y: vertical ? 1 : 0)
-    wave.colors = [NSColor.systemBlue, .systemCyan, .systemBlue].map { $0.cgColor }
-    wave.locations = [0, 0.5, 1]
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-        let drift = CABasicAnimation(keyPath: "locations")
-        drift.fromValue = [-0.5, -0.1, 0.5]
-        drift.toValue = [0.5, 1.1, 1.5]
-        drift.duration = 1.4
-        drift.autoreverses = true
-        drift.repeatCount = .infinity
-        drift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        wave.add(drift, forKey: "sweep")
+private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+/// Reads a JSON number whether it arrived as an integer or a double.
+private func num(_ value: Any?) -> Double? {
+    if let n = value as? NSNumber { return n.doubleValue }
+    if let d = value as? Double { return d }
+    if let i = value as? Int { return Double(i) }
+    return nil
+}
+
+/// The engine sends screen pixels; older callers send fractions of the
+/// screen. Values are fractions only when both are within 0...1.
+private func isFraction(_ x: Double, _ y: Double) -> Bool {
+    return x >= 0 && x <= 1 && y >= 0 && y <= 1
+}
+
+/// A point for CGEvent: global display space, top-left origin, in points.
+/// Pixel values are taken in the main display's point space.
+private func screenPoint(_ x: Double, _ y: Double) -> CGPoint {
+    let bounds = CGDisplayBounds(CGMainDisplayID())
+    if isFraction(x, y) {
+        return CGPoint(x: bounds.origin.x + bounds.size.width * CGFloat(x),
+                       y: bounds.origin.y + bounds.size.height * CGFloat(y))
     }
-    return wave
+    return CGPoint(x: bounds.origin.x + CGFloat(x), y: bounds.origin.y + CGFloat(y))
+}
+
+/// The same point as a fraction of the main display, top-left origin, for
+/// the overlay.
+private func overlayFraction(_ x: Double, _ y: Double) -> (CGFloat, CGFloat) {
+    if isFraction(x, y) { return (CGFloat(x), CGFloat(y)) }
+    let bounds = CGDisplayBounds(CGMainDisplayID())
+    guard bounds.width > 0, bounds.height > 0 else { return (0.5, 0.5) }
+    return ((CGFloat(x) - bounds.origin.x) / bounds.width, (CGFloat(y) - bounds.origin.y) / bounds.height)
+}
+
+/// A width or height for the overlay: fractions pass through, pixels are
+/// divided by the main display's size.
+private func overlayExtent(_ value: Double, horizontal: Bool) -> CGFloat {
+    if value >= 0 && value <= 1 { return CGFloat(value) }
+    let bounds = CGDisplayBounds(CGMainDisplayID())
+    let side = horizontal ? bounds.width : bounds.height
+    return side > 0 ? CGFloat(value) / side : 0.1
+}
+
+/// A scroll amount for CGEvent, clamped so odd input can't trap.
+private func wheelDelta(_ value: Any?, _ fallback: Double) -> Int32 {
+    let v = num(value) ?? fallback
+    guard v.isFinite else { return Int32(fallback) }
+    return Int32(max(-100_000, min(100_000, v)))
+}
+
+/// How long the agent cursor halo takes to reach a target. A click waits
+/// for it so the user sees where Glide acts first.
+private func haloLead() -> CFTimeInterval {
+    return reduceMotion ? 0 : 0.12
+}
+
+/// Eases the halo to a point. Drawing only: the system pointer is not moved.
+private func showHalo(_ x: Double, _ y: Double, press: Bool) {
+    let (fx, fy) = overlayFraction(x, y)
+    let lead = haloLead()
+    GlideAnnotationOverlay.shared.halo(x: fx, y: fy, press: press, duration: lead)
+    if press && lead > 0 && !Thread.isMainThread {
+        usleep(useconds_t(lead * 1_000_000))
+    }
 }
 
 private struct GlideAnnotation {
@@ -37,39 +85,92 @@ private struct GlideAnnotation {
 
 private final class GlideAnnotationCanvas: NSView {
     var items: [GlideAnnotation] = []
+    private var halo: CAShapeLayer?
 
+    /// A thin accent border around the screen while Glide is acting.
     func illuminate() {
         wantsLayer = true
         guard let layer else { return }
-        layer.sublayers?.forEach { if $0.name == "edge" { $0.removeFromSuperlayer() } }
-        let w = bounds.width, h = bounds.height
-        for (i, frame) in [CGRect(x:0,y:0,width:w,height:32), CGRect(x:w-32,y:0,width:32,height:h),
-                           CGRect(x:0,y:h-32,width:w,height:32), CGRect(x:0,y:0,width:32,height:h)].enumerated() {
-            let edge = CAGradientLayer()
-            edge.name = "edge"
-            edge.frame = frame
-            edge.colors = [NSColor.systemBlue.withAlphaComponent(0.96).cgColor,
-                           NSColor.cyan.withAlphaComponent(0.36).cgColor, NSColor.clear.cgColor]
-            edge.locations = [0, 0.23, 1]
-            let start = [CGPoint(x:0.5,y:0), CGPoint(x:1,y:0.5), CGPoint(x:0.5,y:1), CGPoint(x:0,y:0.5)][i]
-            edge.startPoint = start
-            edge.endPoint = CGPoint(x:1-start.x,y:1-start.y)
-            let sweep = blueSweep(frame, vertical: i % 2 == 1)
-            sweep.name = "edge"
-            edge.frame = sweep.bounds
-            sweep.mask = edge
-            layer.addSublayer(sweep)
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                let pulse = CABasicAnimation(keyPath:"opacity")
-                pulse.fromValue = 0.72
-                pulse.toValue = 1
-                pulse.duration = 1.25
-                pulse.autoreverses = true
-                pulse.repeatCount = .infinity
-                pulse.timeOffset = Double(i) * 0.625
-                edge.add(pulse, forKey:"wave")
-            }
+        layer.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
+        let edge = CAShapeLayer()
+        edge.name = "edge"
+        edge.frame = bounds
+        edge.path = CGPath(rect: bounds.insetBy(dx: 1.5, dy: 1.5), transform: nil)
+        edge.fillColor = NSColor.clear.cgColor
+        edge.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.5).cgColor
+        edge.lineWidth = 3
+        layer.addSublayer(edge)
+        if !reduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.25
+            edge.add(fade, forKey: "fade")
         }
+    }
+
+    /// Moves the agent cursor halo to a point in view coordinates. It eases
+    /// from where it was, or from the pointer the first time.
+    func moveHalo(to target: CGPoint, press: Bool, duration: CFTimeInterval) {
+        wantsLayer = true
+        guard let layer else { return }
+        let ring: CAShapeLayer
+        if let existing = halo {
+            ring = existing
+        } else {
+            ring = CAShapeLayer()
+            ring.name = "halo"
+            let size: CGFloat = 26
+            ring.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+            ring.path = CGPath(ellipseIn: ring.bounds.insetBy(dx: 2, dy: 2), transform: nil)
+            ring.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            ring.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.9).cgColor
+            ring.lineWidth = 2
+            ring.shadowColor = NSColor.black.cgColor
+            ring.shadowOpacity = 0.18
+            ring.shadowRadius = 3
+            ring.shadowOffset = .zero
+            ring.contentsScale = window?.backingScaleFactor ?? 2
+            var start = target
+            if let window {
+                let mouse = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+                start = convert(mouse, from: nil)
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ring.position = start
+            CATransaction.commit()
+            layer.addSublayer(ring)
+            halo = ring
+        }
+        let from = ring.presentation()?.position ?? ring.position
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ring.position = target
+        ring.opacity = 1
+        CATransaction.commit()
+        if duration > 0 {
+            let slide = CABasicAnimation(keyPath: "position")
+            slide.fromValue = NSValue(point: from)
+            slide.toValue = NSValue(point: target)
+            slide.duration = duration
+            slide.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ring.add(slide, forKey: "slide")
+        }
+        if press {
+            let tap = CABasicAnimation(keyPath: "transform.scale")
+            tap.fromValue = 1.0
+            tap.toValue = 0.78
+            tap.duration = 0.09
+            tap.autoreverses = true
+            tap.beginTime = CACurrentMediaTime() + duration
+            ring.add(tap, forKey: "press")
+        }
+    }
+
+    func clearHalo() {
+        halo?.removeFromSuperlayer()
+        halo = nil
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -87,45 +188,26 @@ private final class GlideAnnotationCanvas: NSView {
             let rh = max(24.0, item.h * H)
             let rect = NSRect(x: rx - rw * 0.5, y: ry - rh * 0.5, width: rw, height: rh)
 
-            NSColor.systemBlue.withAlphaComponent(0.14).setFill()
-            NSColor.systemBlue.withAlphaComponent(0.92).setStroke()
-
-            if item.kind == "pointer" {
-                let arrow = NSBezierPath()
-                arrow.move(to: NSPoint(x: rx, y: ry))
-                for (dx,dy) in [(4,23),(9,17),(15,26),(19,23),(13,14),(22,13)] {
-                    arrow.line(to: NSPoint(x:rx+CGFloat(dx), y:ry-CGFloat(dy)))
-                }
-                arrow.close()
-                arrow.lineJoinStyle = .round
-                arrow.lineWidth = 2
-                NSColor.systemBlue.setFill()
-                NSColor.white.setStroke()
-                arrow.fill()
-                arrow.stroke()
-            } else if item.kind == "circle" {
-                let p = NSBezierPath(ovalIn: rect)
-                p.lineWidth = 3.0
-                p.fill()
-                p.stroke()
-            } else {
-                let p = NSBezierPath(roundedRect: rect, xRadius: 12.0, yRadius: 12.0)
-                p.lineWidth = 3.0
-                p.fill()
-                p.stroke()
-            }
+            NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
+            NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+            let path = item.kind == "circle"
+                ? NSBezierPath(ovalIn: rect)
+                : NSBezierPath(roundedRect: rect, xRadius: 10.0, yRadius: 10.0)
+            path.lineWidth = 2.0
+            path.fill()
+            path.stroke()
 
             if !item.text.isEmpty {
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                    .font: NSFont.systemFont(ofSize: 12, weight: .medium),
                     .foregroundColor: NSColor.white,
                 ]
                 let str = NSAttributedString(string: item.text, attributes: attrs)
                 let sz = str.size()
-                let pill = NSRect(x: rect.midX - (sz.width + 18) * 0.5, y: rect.maxY + 8, width: sz.width + 18, height: sz.height + 8)
-                NSColor.black.withAlphaComponent(0.82).setFill()
+                let pill = NSRect(x: rect.midX - (sz.width + 16) * 0.5, y: rect.maxY + 6, width: sz.width + 16, height: sz.height + 6)
+                NSColor.black.withAlphaComponent(0.78).setFill()
                 NSBezierPath(roundedRect: pill, xRadius: pill.height * 0.5, yRadius: pill.height * 0.5).fill()
-                str.draw(at: NSPoint(x: pill.minX + 9, y: pill.minY + 4))
+                str.draw(at: NSPoint(x: pill.minX + 8, y: pill.minY + 3))
             }
         }
     }
@@ -152,42 +234,55 @@ private final class GlideAnnotationOverlay {
         canvas = c
     }
 
+    /// Shows the overlay over the main screen. Main thread only.
+    private func present() -> (NSWindow, GlideAnnotationCanvas)? {
+        ensureWindow()
+        guard let win = window, let c = canvas else { return nil }
+        if let screen = NSScreen.screens.first {
+            win.setFrame(screen.frame, display: false)
+            c.frame = NSRect(origin: .zero, size: screen.frame.size)
+        }
+        if !win.isVisible { c.illuminate() }
+        GlideHUDController.shared.showActivity()
+        win.orderFrontRegardless()
+        return (win, c)
+    }
+
+    private func scheduleClear(_ win: NSWindow, _ c: GlideAnnotationCanvas) {
+        clearTimer?.invalidate()
+        clearTimer = Timer.scheduledTimer(withTimeInterval: 3.3, repeats: false) { _ in
+            c.items.removeAll()
+            c.clearHalo()
+            c.needsDisplay = true
+            win.orderOut(nil)
+            c.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
+            GlideHUDController.shared.endActivity()
+        }
+    }
+
     func add(kind: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, text: String) {
         DispatchQueue.main.async {
-            self.ensureWindow()
-            guard let win = self.window, let c = self.canvas else { return }
-            if let screen = NSScreen.screens.first {
-                win.setFrame(screen.frame, display: false)
-                c.frame = NSRect(origin: .zero, size: screen.frame.size)
-            }
-            if !win.isVisible { c.illuminate() }
-            GlideHUDController.shared.showActivity()
-            if kind != "activity" { c.items.removeAll { $0.kind == "pointer" || $0.text.isEmpty } }
-            if kind == "activity", !c.items.contains(where: { $0.kind == "pointer" }) {
-                let point = NSEvent.mouseLocation
-                if win.frame.contains(point) {
-                    let local = win.convertPoint(fromScreen: point)
-                    c.items.append(GlideAnnotation(kind: "pointer", x: local.x / c.bounds.width, y: 1 - local.y / c.bounds.height, w: 0, h: 0, text: "", expiresAt: Date().timeIntervalSince1970 + 3.2))
-                }
-            }
-            if kind == "pointer" || (text.isEmpty && kind != "activity") {
-                c.items.append(GlideAnnotation(kind: "pointer", x: x, y: y, w: 0, h: 0, text: "", expiresAt: Date().timeIntervalSince1970 + 3.2))
-            }
-            if kind != "pointer" && kind != "activity" {
+            guard let shown = self.present() else { return }
+            let (win, c) = shown
+            if kind == "pointer" {
+                let target = CGPoint(x: x * c.bounds.width, y: c.bounds.height - y * c.bounds.height)
+                c.moveHalo(to: target, press: false, duration: haloLead())
+            } else if kind != "activity" {
+                c.items.removeAll { $0.text.isEmpty }
                 c.items.append(GlideAnnotation(kind: kind, x: x, y: y, w: w, h: h, text: text, expiresAt: Date().timeIntervalSince1970 + 3.2))
             }
-            win.orderFrontRegardless()
             c.needsDisplay = true
-            self.clearTimer?.invalidate()
-            self.clearTimer = Timer.scheduledTimer(withTimeInterval: 3.3, repeats: false) { _ in
-                c.items.removeAll()
-                c.needsDisplay = true
-                if c.items.isEmpty {
-                    win.orderOut(nil)
-                    c.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
-                    GlideHUDController.shared.endActivity()
-                }
-            }
+            self.scheduleClear(win, c)
+        }
+    }
+
+    func halo(x: CGFloat, y: CGFloat, press: Bool, duration: CFTimeInterval) {
+        DispatchQueue.main.async {
+            guard let shown = self.present() else { return }
+            let (win, c) = shown
+            let target = CGPoint(x: x * c.bounds.width, y: c.bounds.height - y * c.bounds.height)
+            c.moveHalo(to: target, press: press, duration: duration)
+            self.scheduleClear(win, c)
         }
     }
 
@@ -197,6 +292,7 @@ private final class GlideAnnotationOverlay {
             self.canvas?.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
             GlideHUDController.shared.endActivity()
             self.canvas?.items.removeAll()
+            self.canvas?.clearHalo()
             self.canvas?.needsDisplay = true
             self.window?.orderOut(nil)
         }
@@ -208,21 +304,59 @@ private final class GlideHUDPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// A view that lets clicks fall through to what is behind it.
+private final class GlidePassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// The space dot and label. One click toggles Live and Ghost; it never
+/// starts a window drag.
+private final class GlideSpaceView: NSView {
+    var onClick: (() -> Void)?
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+}
+
+/// The compact Glide pill: space dot and label (click toggles Live and
+/// Ghost), status or input in the middle, then Continue (when a step needs
+/// confirmation), voice, more and stop.
 private final class GlideHUDController: NSObject, NSTextFieldDelegate {
     static let shared = GlideHUDController()
+    private let height: CGFloat = 40
+    private let expandedWidth: CGFloat = 460
+    private let compactWidth: CGFloat = 190
     private let lock = NSLock()
     private var events: [String] = []
     private var panel: GlideHUDPanel?
+    private var spaceView: GlideSpaceView?
+    private var dot: NSView?
+    private var spaceLabel: NSTextField?
+    private var separator: NSView?
+    private var inputField: NSTextField?
+    private var confirmBtn: NSButton?
     private var mic: NSButton?
+    private var menuButton: NSButton?
+    private var stopBtn: NSButton?
     private var compact = false
     private var running = false
-    private var activity: CAGradientLayer?
-    private var menuButton: NSButton?
+    private var activityOn = false
     private var labels = [String:String]()
     private var models = [String]()
     private var selectedModel = ""
     private var dictating = false
-    private var glassContent: NSView?
+    private var lastFlags: Int32 = -1
+    private var globalEscMonitor: Any?
+    private var lastEscTime: TimeInterval = 0
+    private var lastTranscript: String = ""
+    private var isOpen: Bool = false
 
     private func label(_ key: String) -> String { labels[key] ?? key }
 
@@ -266,6 +400,7 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         }
         model.submenu = choices
         menu.addItem(.separator())
+        item("Screen", "display", #selector(onToggleScreen)).state = (lastFlags >= 0 && lastFlags & 8 != 0) ? .on : .off
         item("Dictation", "text.cursor", #selector(toggleDictation)).state = dictating ? .on : .off
         item("Copy", "doc.on.doc", #selector(copyText)).isEnabled = !(inputField?.stringValue.isEmpty ?? true)
         menu.addItem(.separator())
@@ -277,72 +412,73 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         guard let button = menuButton else { return }
         makeMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 6), in: button)
     }
-    private var lastFlags: Int32 = -1
+
+    /// The dot pulses while Glide works or acts on screen.
+    private func refreshDot() {
+        guard let layer = dot?.layer else { return }
+        let flags = max(lastFlags, 0)
+        let ghost = flags & 32 != 0
+        let busy = flags & 2 != 0 || activityOn
+        layer.backgroundColor = (ghost ? NSColor.secondaryLabelColor : NSColor.controlAccentColor).cgColor
+        if busy && !reduceMotion {
+            if layer.animation(forKey: "pulse") == nil {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1.0
+                pulse.toValue = 0.3
+                pulse.duration = 0.7
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(pulse, forKey: "pulse")
+            }
+        } else {
+            layer.removeAnimation(forKey: "pulse")
+        }
+    }
 
     func showActivity() {
-        guard activity == nil, let view = glassContent, panel?.isVisible == true else { return }
-        let wave = blueSweep(view.bounds)
-        wave.opacity = 0.32
-        let mask = CAShapeLayer()
-        func crest(_ rise: CGFloat) -> CGPath {
-            let path = CGMutablePath()
-            let w = view.bounds.width
-            path.move(to: .zero)
-            path.addLine(to: CGPoint(x: 0, y: 24))
-            path.addCurve(to: CGPoint(x: w, y: 24), control1: CGPoint(x: w * 0.34, y: 24 + rise), control2: CGPoint(x: w * 0.66, y: 24 - rise))
-            path.addLine(to: CGPoint(x: w, y: 0))
-            path.closeSubpath()
-            return path
-        }
-        mask.path = crest(30)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let swing = CABasicAnimation(keyPath: "path")
-            swing.fromValue = crest(48)
-            swing.toValue = crest(-48)
-            swing.duration = 1.1
-            swing.autoreverses = true
-            swing.repeatCount = .infinity
-            swing.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            mask.add(swing, forKey: "crest")
-        }
-        wave.mask = mask
-        wave.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        view.layer?.insertSublayer(wave, at: 0)
-        activity = wave
+        activityOn = true
+        refreshDot()
     }
 
     func endActivity() {
-        activity?.removeFromSuperlayer()
-        activity = nil
+        activityOn = false
+        refreshDot()
+    }
+
+    /// Places the controls for the current width, right to left.
+    private func layoutControls(width: CGFloat) {
+        let y = (height - 28) / 2
+        stopBtn?.frame = NSRect(x: width - 34, y: y, width: 28, height: 28)
+        menuButton?.frame = NSRect(x: width - 64, y: y, width: 28, height: 28)
+        mic?.frame = NSRect(x: width - 94, y: y, width: 28, height: 28)
+        mic?.isHidden = compact
+        var right = compact ? width - 66 : width - 98
+        if let confirm = confirmBtn, !confirm.isHidden {
+            let w = max(64, confirm.intrinsicContentSize.width + 12)
+            confirm.frame = NSRect(x: right - w, y: (height - 22) / 2, width: w, height: 22)
+            right -= w + 6
+        }
+        spaceView?.frame = NSRect(x: 6, y: 6, width: min(120, right - 6), height: 28)
+        separator?.frame = NSRect(x: 128, y: 12, width: 1, height: 16)
+        separator?.isHidden = compact
+        inputField?.frame = NSRect(x: 138, y: 11, width: max(0, right - 142), height: 18)
+        inputField?.isHidden = compact
     }
 
     @objc private func toggleSize() {
         guard let panel else { return }
         compact.toggle()
-        let width: CGFloat = compact ? 138 : 510
+        let width = compact ? compactWidth : expandedWidth
         var frame = panel.frame
         frame.origin.x = frame.midX - width / 2
         frame.size.width = width
         if let visible = panel.screen?.visibleFrame {
             frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - width))
         }
-        inputField?.isHidden = compact
-        menuButton?.setFrameOrigin(NSPoint(x: width - 68, y: 9))
-        screenBtn?.setFrameOrigin(NSPoint(x: width - 98, y: 9))
-        stopBtn?.setFrameOrigin(NSPoint(x: width - 36, y: 9))
-        let active = activity != nil
-        endActivity()
-        panel.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        if active { showActivity() }
+        panel.setFrame(frame, display: true, animate: !reduceMotion)
+        layoutControls(width: width)
     }
-    private var inputField: NSTextField?
-
-    private var screenBtn: NSButton?
-    private var stopBtn: NSButton?
-    private var globalEscMonitor: Any?
-    private var lastEscTime: TimeInterval = 0
-    private var lastTranscript: String = ""
-    private var isOpen: Bool = false
 
     private func pushEvent(_ dict: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
@@ -367,8 +503,7 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
 
     private func buildPanel() {
         if panel != nil { return }
-        let width: CGFloat = 510
-        let height: CGFloat = 46
+        let width = expandedWidth
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(x: screenFrame.midX - width * 0.5, y: screenFrame.minY + 34)
 
@@ -393,7 +528,6 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         let content = NSView(frame: container.bounds)
         content.autoresizingMask = [.width, .height]
         content.wantsLayer = true
-        glassContent = content
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: container.bounds)
             glass.style = .clear
@@ -410,37 +544,75 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
             effect.addSubview(content)
             container.addSubview(effect)
         }
-        func control(_ x: CGFloat, _ symbol: String, _ title: String, _ action: Selector) -> NSButton {
-            let button = NSButton(frame: NSRect(x: x, y: 9, width: 28, height: 28))
+
+        let space = GlideSpaceView(frame: NSRect(x: 6, y: 6, width: 120, height: 28))
+        space.setAccessibilityElement(true)
+        space.setAccessibilityRole(.button)
+        space.setAccessibilityLabel(label("Local · Live"))
+        space.onClick = { [weak self] in self?.onToggleSpace() }
+        let dotView = GlidePassthroughView(frame: NSRect(x: 9, y: 10, width: 8, height: 8))
+        dotView.wantsLayer = true
+        dotView.layer?.cornerRadius = 4
+        dotView.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        space.addSubview(dotView)
+        let spaceText = NSTextField(labelWithString: label("Local · Live"))
+        spaceText.frame = NSRect(x: 23, y: 6, width: 94, height: 16)
+        spaceText.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        spaceText.textColor = .secondaryLabelColor
+        spaceText.lineBreakMode = .byTruncatingTail
+        space.addSubview(spaceText)
+        content.addSubview(space)
+
+        let line = GlidePassthroughView(frame: NSRect(x: 128, y: 12, width: 1, height: 16))
+        line.wantsLayer = true
+        line.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        content.addSubview(line)
+
+        let field = NSTextField(frame: NSRect(x: 138, y: 11, width: width - 240, height: 18))
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        field.placeholderString = "Glide"
+        field.lineBreakMode = .byTruncatingTail
+        field.delegate = self
+        field.target = self
+        field.action = #selector(onSubmitText)
+        content.addSubview(field)
+
+        let confirm = NSButton(title: label("Continue"), target: self, action: #selector(onConfirm))
+        confirm.bezelStyle = .inline
+        confirm.controlSize = .small
+        confirm.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        confirm.isHidden = true
+        content.addSubview(confirm)
+
+        func control(_ symbol: String, _ title: String, _ action: Selector) -> NSButton {
+            let button = NSButton(frame: NSRect(x: 0, y: 6, width: 28, height: 28))
             button.title = ""
             button.isBordered = false
             button.imagePosition = .imageOnly
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-            button.symbolConfiguration = .init(pointSize: 14, weight: .medium)
+            button.symbolConfiguration = .init(pointSize: 13, weight: .medium)
             button.target = self
             button.action = action
             button.toolTip = title
             content.addSubview(button)
             return button
         }
-        mic = control(10, "waveform", "Voice", #selector(onToggleVoice))
-        screenBtn = control(width - 98, "display", "Screen", #selector(onToggleScreen))
-        menuButton = control(width - 68, "ellipsis", "More", #selector(showMenu))
-        stopBtn = control(width - 36, "xmark", "Close", #selector(onCloseOrStop))
+        mic = control("waveform", "Voice", #selector(onToggleVoice))
+        menuButton = control("ellipsis", "More", #selector(showMenu))
+        stopBtn = control("xmark", "Close", #selector(onCloseOrStop))
 
-        let field = NSTextField(frame: NSRect(x: 46, y: 13, width: width - 150, height: 20))
-        field.isBordered = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        field.placeholderString = "Glide"
-        field.delegate = self
-        field.target = self
-        field.action = #selector(onSubmitText)
-        content.addSubview(field)
         p.contentView = container
         panel = p
+        spaceView = space
+        dot = dotView
+        spaceLabel = spaceText
+        separator = line
         inputField = field
+        confirmBtn = confirm
+        layoutControls(width: width)
     }
 
     func show(modelsJson: String, selected: String) {
@@ -491,8 +663,8 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         selectedModel = selected
         dictating = false
         inputField?.isEditable = true
-        screenBtn?.toolTip = label("Screen")
         menuButton?.toolTip = label("More")
+        confirmBtn?.title = label("Continue")
     }
 
     func setState(status: String, transcript: String, flags: Int32, level: Float) {
@@ -500,11 +672,12 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
             let listening = (flags & 1) != 0
             let busy = (flags & 2) != 0
             let speaking = (flags & 4) != 0
-            let watching = (flags & 8) != 0
+            let ghost = (flags & 32) != 0
+            let confirming = (flags & 64) != 0
 
             self.running = busy || speaking
             if self.lastFlags != flags {
-                self.mic?.image = NSImage(systemSymbolName: listening ? "waveform" : "pause.circle", accessibilityDescription: self.label(listening ? "Pause" : "Resume"))
+                self.mic?.image = NSImage(systemSymbolName: listening ? "waveform" : "mic.slash", accessibilityDescription: self.label(listening ? "Pause" : "Resume"))
             }
 
             if self.dictating && !transcript.isEmpty {
@@ -519,18 +692,27 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
                     self.inputField?.placeholderString = status
                 }
             }
+            self.inputField?.toolTip = status.isEmpty ? nil : status
             self.lastTranscript = transcript
             guard self.lastFlags != flags else { return }
+            let confirmChanged = self.lastFlags < 0 || ((self.lastFlags & 64) != 0) != confirming
             self.lastFlags = flags
+            let space = self.label(ghost ? "Local · Ghost" : "Local · Live")
+            self.spaceLabel?.stringValue = space
+            self.spaceView?.setAccessibilityLabel(space)
+            self.refreshDot()
             self.mic?.toolTip = self.label(listening ? "Pause" : "Resume")
             self.mic?.contentTintColor = listening ? .labelColor : .secondaryLabelColor
-            self.screenBtn?.contentTintColor = watching ? .systemBlue : .labelColor
             self.stopBtn?.toolTip = self.label(self.running ? "Stop" : "Close")
             self.stopBtn?.image = NSImage(
-                systemSymbolName: (busy || speaking) ? "stop.fill" : "xmark",
-                accessibilityDescription: "Stop"
+                systemSymbolName: self.running ? "stop.fill" : "xmark",
+                accessibilityDescription: self.label(self.running ? "Stop" : "Close")
             )
-            self.stopBtn?.contentTintColor = (busy || speaking) ? NSColor.systemRed : NSColor.secondaryLabelColor
+            self.stopBtn?.contentTintColor = self.running ? NSColor.labelColor : NSColor.secondaryLabelColor
+            if confirmChanged {
+                self.confirmBtn?.isHidden = !confirming
+                self.layoutControls(width: self.compact ? self.compactWidth : self.expandedWidth)
+            }
         }
     }
 
@@ -542,8 +724,16 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         pushEvent(["type": "toggle_screen"])
     }
 
+    @objc private func onToggleSpace() {
+        pushEvent(["type": "toggle_space"])
+    }
+
+    @objc private func onConfirm() {
+        pushEvent(["type": "confirm"])
+    }
+
     @objc private func onCloseOrStop() {
-        if running {
+        if running || (lastFlags >= 0 && lastFlags & 64 != 0) {
             pushEvent(["type": "stop"])
         } else {
             hide()
@@ -551,8 +741,9 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         }
     }
 
+    /// Typed text is sent even while Glide works: it steers the running task.
     @objc private func onSubmitText() {
-        guard let field = inputField, lastFlags & 2 == 0 else { return }
+        guard let field = inputField else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return }
         if dictating { copyText(); return }
@@ -612,13 +803,6 @@ private func keyCodeForName(_ name: String) -> CGKeyCode? {
     }
 }
 
-private func screenPoint(_ nx: Double, _ ny: Double) -> CGPoint {
-    let bounds = CGDisplayBounds(CGMainDisplayID())
-    let x = bounds.origin.x + bounds.size.width * CGFloat(max(0.0, min(1.0, nx)))
-    let y = bounds.origin.y + bounds.size.height * CGFloat(max(0.0, min(1.0, ny)))
-    return CGPoint(x: x, y: y)
-}
-
 private func execDesktopAction(_ dict: [String: Any]) -> Bool {
     guard let op = dict["op"] as? String else { return false }
     let src = CGEventSource(stateID: .hidSystemState)
@@ -635,15 +819,23 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
         guard let urlStr = dict["url"] as? String, let url = URL(string: urlStr) else { return false }
         return NSWorkspace.shared.open(url)
 
+    case "halo":
+        guard let x = num(dict["x"]), let y = num(dict["y"]) else { return false }
+        showHalo(x, y, press: (dict["press"] as? Bool) ?? false)
+        return true
+
     case "move":
-        GlideAnnotationOverlay.shared.add(kind: "pointer", x: CGFloat(dict["x"] as? Double ?? 0.5), y: CGFloat(dict["y"] as? Double ?? 0.5), w: 0, h: 0, text: "")
-        let pt = screenPoint(dict["x"] as? Double ?? 0.5, dict["y"] as? Double ?? 0.5)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+        let x = num(dict["x"]) ?? 0.5
+        let y = num(dict["y"]) ?? 0.5
+        showHalo(x, y, press: false)
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: screenPoint(x, y), mouseButton: .left)?.post(tap: .cghidEventTap)
         return true
 
     case "click", "double_click", "right_click", "middle_click":
-        let pt = screenPoint(dict["x"] as? Double ?? 0.5, dict["y"] as? Double ?? 0.5)
-        GlideAnnotationOverlay.shared.add(kind: "circle", x: CGFloat(dict["x"] as? Double ?? 0.5), y: CGFloat(dict["y"] as? Double ?? 0.5), w: 0.028, h: 0.045, text: "")
+        let x = num(dict["x"]) ?? 0.5
+        let y = num(dict["y"]) ?? 0.5
+        let pt = screenPoint(x, y)
+        showHalo(x, y, press: true)
         let isRight = op == "right_click"
         let middle = op == "middle_click"
         let downType: CGEventType = middle ? .otherMouseDown : isRight ? .rightMouseDown : .leftMouseDown
@@ -663,25 +855,28 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
         return true
 
     case "drag":
-        guard let x = (dict["x1"] ?? dict["x"]) as? Double, let y = (dict["y1"] ?? dict["y"]) as? Double,
-              let tx = (dict["x2"] ?? dict["to_x"]) as? Double, let ty = (dict["y2"] ?? dict["to_y"]) as? Double else { return false }
+        guard let x = num(dict["x1"] ?? dict["x"]), let y = num(dict["y1"] ?? dict["y"]),
+              let tx = num(dict["x2"] ?? dict["to_x"]), let ty = num(dict["y2"] ?? dict["to_y"]) else { return false }
         let p1 = screenPoint(x, y)
         let p2 = screenPoint(tx, ty)
+        let f1 = overlayFraction(x, y)
+        let f2 = overlayFraction(tx, ty)
+        showHalo(x, y, press: true)
         CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
         let steps = 10
         for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
             let pt = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
             CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-            GlideAnnotationOverlay.shared.add(kind: "pointer", x: x + (tx-x)*t, y: y + (ty-y)*t, w: 0, h: 0, text: "")
+            GlideAnnotationOverlay.shared.halo(x: f1.0 + (f2.0 - f1.0) * t, y: f1.1 + (f2.1 - f1.1) * t, press: false, duration: 0)
             usleep(8000)
         }
         CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)
         return true
 
     case "scroll":
-        let dy = Int32(clamping: dict["dy"] as? Int ?? -240)
-        let dx = Int32(clamping: dict["dx"] as? Int ?? 0)
+        let dy = wheelDelta(dict["dy"], -240)
+        let dx = wheelDelta(dict["dx"], 0)
         CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)?.post(tap: .cghidEventTap)
         return true
 
@@ -727,10 +922,9 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
 
     case "annotate":
         let kind = (dict["kind"] as? String) ?? "box"
-        let x = CGFloat(dict["x"] as? Double ?? 0.5)
-        let y = CGFloat(dict["y"] as? Double ?? 0.5)
-        let w = CGFloat(dict["w"] as? Double ?? 0.14)
-        let h = CGFloat(dict["h"] as? Double ?? 0.08)
+        let (x, y) = overlayFraction(num(dict["x"]) ?? 0.5, num(dict["y"]) ?? 0.5)
+        let w = overlayExtent(num(dict["w"]) ?? 0.14, horizontal: true)
+        let h = overlayExtent(num(dict["h"]) ?? 0.08, horizontal: false)
         let text = (dict["text"] as? String) ?? ""
         GlideAnnotationOverlay.shared.add(kind: kind, x: x, y: y, w: w, h: h, text: text)
         return true
@@ -829,12 +1023,13 @@ public func vouyGlideExecAction(_ jsonPtr: UnsafePointer<CChar>?) -> Int32 {
     guard let jsonPtr = jsonPtr,
           let data = String(cString: jsonPtr).data(using: .utf8),
           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return 0 }
-    if dict["op"] as? String == "activity" {
+    let op = dict["op"] as? String
+    if op == "activity" {
         GlideAnnotationOverlay.shared.add(kind: "activity", x: 0, y: 0, w: 0, h: 0, text: "")
         return 1
     }
     guard execDesktopAction(dict) else { return 0 }
-    if GlideHUDController.shared.openState() {
+    if op != "halo" && GlideHUDController.shared.openState() {
         GlideAnnotationOverlay.shared.add(kind: "activity", x: 0, y: 0, w: 0, h: 0, text: "")
     }
     return 1

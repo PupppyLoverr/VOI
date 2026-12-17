@@ -2221,8 +2221,7 @@ impl VouyApp {
                     let input = params["input"].clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let reply = crate::computer::run(&action, &input);
-                            engine.respond(id, json!({"content": reply.to_string(), "isError": reply["ok"] != true}));
+                            engine.respond(id, crate::computer::tool_reply(&action, &input));
                         })
                         .detach();
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("bg_task") {

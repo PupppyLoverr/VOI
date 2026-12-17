@@ -1211,54 +1211,56 @@ impl VouyApp {
         out.push(self.group("App", vec![self.row(tr("Reply font"), None, font_seg.into_any_element(), cx).into_any_element(), self.row(tr("Language"), Some(tr("Menus, messages and the agent")), picker, cx).into_any_element()], cx));
         let crew_beta = config::crew_beta_enabled();
         let glide_beta = config::glide_beta_enabled();
-        out.push(self.group(
-            "Features",
-            vec![
-                self.icon_row(
-                    "crew",
-                    tr("Crew"),
-                    Some(tr("Dedicated AI teammates with custom roles, looks, and memory")),
-                    None,
-                    toggle("beta-crew", crew_beta, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let next = !crew_beta;
-                            config::set_crew_beta_enabled(next);
-                            if !next && this.crew.open {
-                                this.crew.open = false;
-                                this.crew.inspector_open = false;
+        let mut features = vec![
+            self.icon_row(
+                "crew",
+                tr("Crew"),
+                Some(tr("Dedicated AI teammates with custom roles, looks, and memory")),
+                None,
+                toggle("beta-crew", crew_beta, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = !crew_beta;
+                        config::set_crew_beta_enabled(next);
+                        if !next && this.crew.open {
+                            this.crew.open = false;
+                            this.crew.inspector_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.icon_row(
+                "glide",
+                tr("Glide"),
+                Some(tr("Use apps on your desktop by voice or text")),
+                Some("Beta"),
+                toggle("beta-glide", glide_beta, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = !glide_beta;
+                        config::set_glide_beta_enabled(next);
+                        if !next {
+                            if this.glide.hud_open {
+                                this.close_glide_hud(cx);
                             }
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    cx,
-                )
-                .into_any_element(),
-                self.icon_row(
-                    "glide",
-                    tr("Glide"),
-                    Some(tr("Talk with Vouy while sharing your screen")),
-                    Some("Beta"),
-                    toggle("beta-glide", glide_beta, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let next = !glide_beta;
-                            config::set_glide_beta_enabled(next);
-                            if !next {
-                                if this.glide.hud_open {
-                                    this.close_glide_hud(cx);
-                                }
-                                if this.glide.open {
-                                    this.glide.open = false;
-                                }
+                            if this.glide.open {
+                                this.glide.open = false;
                             }
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    cx,
-                )
-                .into_any_element(),
-            ],
-            cx,
-        ));
+                            // A request still running would keep acting on the desktop.
+                            this.cancel_glide_request(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if glide_beta {
+            features.extend(self.glide_rows(cx));
+        }
+        out.push(self.group("Features", features, cx));
         out.push(self.route_group(cx));
         let on = config::notifications();
         out.push(self.group(
@@ -2316,6 +2318,62 @@ impl VouyApp {
         ];
         out.push(self.group("Capabilities & limits", caps, cx));
         out
+    }
+
+    /// Glide sub-settings: when screenshots may be sent, and Ghost mode.
+    fn glide_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = *Theme::get(cx);
+        let vision = config::glide_vision();
+        let mut seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.hover);
+        for (key, label) in [("auto", "Auto"), ("always", "Always"), ("never", "Never")] {
+            let on = vision == key;
+            seg = seg.child(
+                div()
+                    .id(SharedString::from(format!("glide-vision-{key}")))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |d| d.bg(t.selected))
+                    .hover(|s| s.text_color(t.text))
+                    .child(tr(label))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        config::set_glide_vision(key);
+                        cx.notify();
+                    })),
+            );
+        }
+        let ghost = config::glide_ghost_mode();
+        vec![
+            self.icon_row(
+                "image",
+                tr("Glide screenshots"),
+                Some(tr("Glide reads apps as text. Auto sends a screenshot only when an app shows little text or you ask how something looks.")),
+                None,
+                seg.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.icon_row(
+                "desktop-action",
+                tr("Ghost mode"),
+                Some(tr("Act on buttons and fields without moving your pointer or typing. Some apps only work in Live mode.")),
+                None,
+                toggle("glide-ghost", ghost, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        config::set_glide_ghost_mode(!ghost);
+                        this.glide.ghost = !ghost;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ]
     }
 
     fn page_memory(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

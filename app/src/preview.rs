@@ -677,6 +677,19 @@ mod imp {
     pub fn glide_hud_is_open() -> bool { false }
     pub fn glide_hud_set_state(_status: &str, _transcript: &str, _flags: i32, _level: f32) {}
     pub fn glide_hud_poll_event() -> Option<String> { None }
+    /// Windows has no Swift HUD: Glide actions run through `computer::glide_step`
+    /// (native engine input, then the PowerShell daemon). computer.rs never
+    /// calls this function on Windows, so this cannot recurse.
+    #[cfg(target_os = "windows")]
+    pub fn glide_exec_action(json: &str) -> bool {
+        let Ok(act) = serde_json::from_str::<serde_json::Value>(json) else { return false };
+        // HUD-only visuals have no Windows equivalent yet.
+        if matches!(act["op"].as_str(), Some("halo" | "activity")) {
+            return false;
+        }
+        crate::computer::glide_step(&act).is_ok_and(|reply| crate::glide_native::ok(&reply))
+    }
+    #[cfg(not(target_os = "windows"))]
     pub fn glide_exec_action(_json: &str) -> bool { false }
     pub fn glide_clear_annotations() {}
     pub fn glide_screen_context() -> String { String::new() }
