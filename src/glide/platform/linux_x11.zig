@@ -125,11 +125,11 @@ pub fn input(ev: backend.InputEvent) backend.Error!void {
             _ = x.f.XTestFakeButtonEvent(x.dpy, 1, 0, 0);
         },
         .scroll => |s| {
-            // Positive dy scrolls up and positive dx scrolls left, as CGEvent
-            // wheel deltas do; one unit is one wheel notch (buttons 4-7).
+            // One unit is one wheel notch: a click of button 4 (up), 5
+            // (down), 6 (left) or 7 (right).
             motion(x, s.x, s.y);
-            wheel(x, s.dy, 4, 5);
-            wheel(x, s.dx, 6, 7);
+            wheel(x, s.dy, wheelButton(.vertical, s.dy));
+            wheel(x, s.dx, wheelButton(.horizontal, s.dx));
         },
         .key => |k| try keyCombo(x, k.key, k.mods),
         .text => |t| try typeText(x, t),
@@ -151,9 +151,19 @@ fn clickButton(x: *X, btn: c_uint) void {
     _ = x.f.XTestFakeButtonEvent(x.dpy, btn, 0, 0);
 }
 
-fn wheel(x: *X, delta: i32, pos: c_uint, neg: c_uint) void {
+/// The X wheel button for `delta` on an axis, following
+/// `backend.InputEvent.scroll`: `dy > 0` is up (4), `dy < 0` down (5),
+/// `dx < 0` left (6), `dx > 0` right (7).
+fn wheelButton(axis: enum { vertical, horizontal }, delta: i32) c_uint {
+    return switch (axis) {
+        .vertical => if (delta > 0) 4 else 5,
+        .horizontal => if (delta > 0) 7 else 6,
+    };
+}
+
+fn wheel(x: *X, delta: i32, button: c_uint) void {
     const n = @min(@abs(delta), 100);
-    for (0..n) |_| clickButton(x, if (delta > 0) pos else neg);
+    for (0..n) |_| clickButton(x, button);
 }
 
 fn key(x: *X, code: u8, down: bool) void {
@@ -359,6 +369,13 @@ test "drag steps and modifier lookup cannot misbehave" {
     try std.testing.expectEqualSlices(u8, &.{ 8, 9 }, modifierCodes(km, .{ .ctrl = true }, true, &buf).?);
     try std.testing.expectEqual(@as(?[]const u8, null), modifierCodes(km, .{ .ctrl = true, .super = true }, false, &buf));
     try std.testing.expectEqual(@as(usize, 0), modifierCodes(km, .{}, false, &buf).?.len);
+}
+
+test "wheel buttons follow the scroll convention" {
+    try std.testing.expectEqual(@as(c_uint, 4), wheelButton(.vertical, 3));
+    try std.testing.expectEqual(@as(c_uint, 5), wheelButton(.vertical, -3));
+    try std.testing.expectEqual(@as(c_uint, 7), wheelButton(.horizontal, 2));
+    try std.testing.expectEqual(@as(c_uint, 6), wheelButton(.horizontal, -2));
 }
 
 test "keysyms for text and key names" {

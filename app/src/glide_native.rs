@@ -4,9 +4,11 @@
 //! call is one JSON request and one JSON reply; see `docs/glide-engine.md`.
 //! Calls are serialized behind one mutex because the engine keeps the last
 //! snapshot (element ids refer to it). Every reply gets `ms`, the wall time of
-//! the call, so callers can show and log latency.
+//! the call, so callers can show and log latency. `halt` is the exception: it
+//! skips the mutex (see `halt`).
 
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,19 @@ unsafe extern "C" {
 }
 
 static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// The app's copy of the engine's emergency stop, set by `halt` and cleared
+/// by `resume_for`. The per-OS paths in `computer.rs` act without the engine, so
+/// they check this instead.
+static HALTED: AtomicBool = AtomicBool::new(false);
+/// Counts stops, so a resume for a request made before the latest stop does
+/// nothing (see `resume_for`).
+static STOPS: AtomicU64 = AtomicU64::new(0);
+/// Held only while the latch flips, never during a call, so `halt` never
+/// waits long. It keeps a stop from landing between a resume's check and
+/// its flip.
+static FLIP: Mutex<()> = Mutex::new(());
+const HALT_REQUEST: &[u8] = br#"{"op":"halt"}"#;
+const RESUME_REQUEST: &[u8] = br#"{"op":"resume"}"#;
 static PROBE: OnceLock<Value> = OnceLock::new();
 /// The latest probe and when it ran; see `capabilities`.
 static CAPS: OnceLock<Mutex<(Instant, Value)>> = OnceLock::new();
@@ -30,11 +45,20 @@ pub fn call(req: &Value) -> Result<Value, String> {
     let lock = LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let started = Instant::now();
+    let mut value = engine_call(&bytes)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("ms".into(), json!(ms_since(started)));
+    }
+    Ok(value)
+}
+
+/// One request to the engine, without the lock.
+fn engine_call(req: &[u8]) -> Result<Value, String> {
     let mut len = 0usize;
-    // SAFETY: `bytes` outlives the call; the engine returns a buffer it
+    // SAFETY: `req` outlives the call; the engine returns a buffer it
     // allocated, which we copy and hand back with the same length.
     let reply = unsafe {
-        let ptr = vouy_glide_call(bytes.as_ptr(), bytes.len(), &mut len);
+        let ptr = vouy_glide_call(req.as_ptr(), req.len(), &mut len);
         if ptr.is_null() {
             return Err("Glide engine is out of memory".into());
         }
@@ -42,12 +66,80 @@ pub fn call(req: &Value) -> Result<Value, String> {
         vouy_glide_free(ptr, len);
         out
     };
-    let ms = ms_since(started);
-    let mut value: Value = serde_json::from_slice(&reply).map_err(|e| format!("Glide engine reply: {e}"))?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("ms".into(), json!(ms));
+    serde_json::from_slice(&reply).map_err(|e| format!("Glide engine reply: {e}"))
+}
+
+/// Turns on the engine's emergency stop: until `resume_for`, `act`, `do`,
+/// `input` and `batch` fail at once with code `halted`, and a call under way
+/// stops at its next check (docs/glide-engine.md, "halt and resume").
+///
+/// This skips the call lock on purpose. `call` holds that lock for a whole
+/// call, so a halt sent through it would wait behind the very action it should
+/// stop. The engine allows it: `halt` and `resume` only flip an atomic flag
+/// and touch no other engine state. Returns false if the engine did not
+/// confirm (the app's own copy is set either way).
+pub fn halt() -> bool {
+    let _flip = FLIP.lock().unwrap_or_else(|p| p.into_inner());
+    STOPS.fetch_add(1, Ordering::SeqCst);
+    HALTED.store(true, Ordering::SeqCst);
+    latch(HALT_REQUEST)
+}
+
+/// How many stops there have been. Read it when the user makes a request and
+/// pass it to `resume_for`.
+pub fn stops() -> u64 {
+    STOPS.load(Ordering::SeqCst)
+}
+
+/// Turns the emergency stop off for a request the user made when `stops`
+/// read `seen`. Call it only for a new request from the user, off the UI
+/// thread: it waits for the call in flight, so an action that started before
+/// the stop ends at its next check instead of carrying on unstopped. Does
+/// nothing and returns false if the user stopped again since `seen`.
+pub fn resume_for(seen: u64) -> bool {
+    let lock = LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _flip = FLIP.lock().unwrap_or_else(|p| p.into_inner());
+    if STOPS.load(Ordering::SeqCst) != seen {
+        return false;
     }
-    Ok(value)
+    lift()
+}
+
+/// Clears the stop in the engine and the app's copy. Hold `FLIP`.
+fn lift() -> bool {
+    let ok = latch(RESUME_REQUEST);
+    HALTED.store(false, Ordering::SeqCst);
+    ok
+}
+
+/// True while the emergency stop is on. Reads the app's copy, so it is cheap
+/// and never waits for the engine.
+pub fn is_halted() -> bool {
+    HALTED.load(Ordering::SeqCst)
+}
+
+fn latch(req: &[u8]) -> bool {
+    engine_call(req).is_ok_and(|reply| ok(&reply))
+}
+
+/// Serializes tests that use the process-wide emergency stop, and turns the
+/// stop off again when dropped, also after a failed assert.
+#[cfg(test)]
+pub struct TestLatch(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestLatch {
+    fn drop(&mut self) {
+        let _flip = FLIP.lock().unwrap_or_else(|p| p.into_inner());
+        lift();
+    }
+}
+
+#[cfg(test)]
+pub fn test_latch() -> TestLatch {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TestLatch(TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
 /// Like `call`, but a failed call becomes an engine-style failure reply
@@ -152,5 +244,70 @@ mod tests {
     fn code_is_empty_when_missing() {
         assert_eq!(super::code(&json!({"ok": false, "code": "permission"})), "permission");
         assert_eq!(super::code(&json!({"ok": true})), "");
+    }
+
+    #[test]
+    fn latch_requests_are_the_engine_ops() {
+        let halt: serde_json::Value = serde_json::from_slice(super::HALT_REQUEST).unwrap();
+        let resume: serde_json::Value = serde_json::from_slice(super::RESUME_REQUEST).unwrap();
+        assert_eq!(halt, json!({"op": "halt"}));
+        assert_eq!(resume, json!({"op": "resume"}));
+    }
+
+    #[test]
+    fn halt_refuses_actions_until_resume() {
+        let _latch = super::test_latch();
+        // No snapshot is taken, so the engine never reaches the desktop:
+        // without the stop this act fails with not_found.
+        let act = json!({"op": "act", "id": "e1", "action": "press", "ghost": true});
+        assert!(super::halt());
+        assert!(super::is_halted());
+        let reply = super::call(&act).unwrap();
+        assert_eq!(super::code(&reply), "halted", "{reply}");
+        assert_eq!(reply["delivery"], "not_delivered");
+        assert!(super::resume_for(super::stops()));
+        assert!(!super::is_halted());
+        let reply = super::call(&act).unwrap();
+        assert!(!super::ok(&reply));
+        assert_ne!(super::code(&reply), "halted", "{reply}");
+    }
+
+    #[test]
+    fn halt_does_not_wait_for_the_call_lock() {
+        let _latch = super::test_latch();
+        let lock = super::LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let held = lock.lock().unwrap_or_else(|p| p.into_inner());
+        // `call` is blocked while the lock is held; halt is not.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((super::halt(), super::is_halted()));
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(done, Ok((true, true)));
+    }
+
+    #[test]
+    fn resume_waits_for_the_call_in_flight_and_loses_to_a_later_stop() {
+        let _latch = super::test_latch();
+        super::halt();
+        let seen = super::stops();
+        let lock = super::LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let held = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let waiter = std::thread::spawn(move || super::resume_for(seen));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The call in flight started before the stop, so it still runs halted.
+        assert!(super::is_halted());
+        drop(held);
+        assert!(waiter.join().unwrap());
+        assert!(!super::is_halted());
+
+        // A stop after the request was made wins over that request's resume.
+        let seen = super::stops();
+        super::halt();
+        assert!(!super::resume_for(seen));
+        assert!(super::is_halted());
+        let reply = super::call(&json!({"op": "act", "id": "e1", "action": "press", "ghost": true})).unwrap();
+        assert_eq!(super::code(&reply), "halted", "{reply}");
     }
 }

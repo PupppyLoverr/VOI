@@ -1031,9 +1031,9 @@ fn mouse(l: *const Lib, kind: u32, x: i32, y: i32, button: u32, clicks: u8) Erro
 
 /// Wheel events go to the window under the pointer, so the pointer moves
 /// there first. In wheel lines, positive `dy` scrolls up and positive `dx`
-/// scrolls right (see `phrase.zig`); CGEvent's horizontal wheel is positive
-/// to the left, so `dx` is negated. Big amounts go out 10 lines at a time
-/// because some apps cap what one event can move.
+/// scrolls right (`backend.InputEvent.scroll`); CGEvent's horizontal wheel
+/// is positive to the left, so `dx` is negated. Big amounts go out 10
+/// lines at a time because some apps cap what one event can move.
 fn scroll(l: *const Lib, x: i32, y: i32, dx: i32, dy: i32) Error!void {
     try mouse(l, kCGEventMouseMoved, x, y, kCGMouseButtonLeft, 0);
     var rx: i64 = -@as(i64, dx);

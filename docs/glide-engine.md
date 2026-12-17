@@ -157,7 +157,7 @@ Acts on an element without moving the pointer.
 {"ok":true,"id":"e2","via":"element","delivery":"unverified","verified":false,"observed":"Invoice Q4"}
 ```
 
-After an element `set_value`, the engine reads the value back when the backend can. `verified` says whether it matches (ignoring surrounding spaces). If not, `delivery` is `unverified` and `observed` holds what the element shows (cut to 200 bytes). Password fields are never read back.
+After an element `set_value`, the engine reads the value back when the backend can. `verified` says whether it matches (ignoring surrounding spaces). If not, `delivery` is `unverified` and `observed` holds what the element shows (cut to 200 bytes). Password fields are never read back. The read-back holds at most 1 KiB, cut on a character boundary. A read-back that fills it to within 3 bytes counts as verified when it is the start of the value.
 
 ### `find`
 
@@ -178,28 +178,43 @@ If `complete` is false, a better match may be missing from the list.
 Runs a natural-language command when tiers 0 and 1 can handle it alone. Otherwise it reports that a model is needed, so the app can send it on.
 
 ```json
-{"op":"do","text":"click export pdf","confirm":false}
+{"op":"do","text":"click export pdf","confirm":false,"ghost":false}
 ```
 
 ```json
 {"ok":true,"done":true,"tier":1,"steps":[{"action":"press","id":"e5","via":"element"}],"delivery":"delivered","say":"Pressed Export PDF"}
 {"ok":true,"done":false,"tier":2,"reason":"needs_model"}
+{"ok":true,"done":false,"tier":2,"reason":"needs_model","detail":"5 elements match \"page 2\": e12 radio \"Page 2\", e20 tab \"page 2\", e31 tab \"page 2\", e40 tab \"page 2\", e52 tab \"page 2\"; act on one by id","rev":7}
 {"ok":false,"code":"needs_confirmation","error":"\"Send\" sends a message. Confirm to continue.","delivery":"not_delivered","kind":"send","steps":[...]}
 ```
+
+A reply with `"done": false` may carry a `"detail"` saying why the engine handed the command on.
 
 Tier 0 phrases:
 
 | Phrase | Action |
 | --- | --- |
-| `open <app>`, `launch <app>`, `start <app>` | Open the app |
+| `open <app>`, `open up <app>`, `launch <app>`, `start <app>` | Open the app |
 | `go to <url>`, `open <domain.tld>` | Open the URL |
 | `switch to <app>` | Open or focus the app |
 | `scroll up/down/left/right [a lot]` | Scroll |
 | `press <combo>`, such as `press cmd+s` or `press ctrl shift t` | Key combination |
-| `type <text>`, `write <text>` | Type the text into the focused element |
-| `copy`, `paste`, `undo`, `redo`, `select all`, `save`, `new tab`, `close tab`, `find <text>` | Platform shortcuts |
+| `type <text>`, `type in <text>`, `write "<text>"` | Type the text into the focused element |
+| `find "<text>"`, `find <text> on this page`, `search this page for <text>`, `search for <text> on the page` | The find shortcut, then the text |
+| `copy`, `paste`, `undo`, `redo`, `select all`, `save`, `new tab`, `close tab`, `find` | Platform shortcuts |
 
-Tier 1 phrases have the shape `<verb> <target>`. The verbs are `click`, `press`, `tap`, `hit`, `select`, `choose`, `check`, `uncheck`, `toggle`, `focus`, `open` (when the target matches an element) and `expand`. The form `set <target> to <value>` (also `fill`, `enter <value> in <target>`) is supported too. The target must resolve with a score of at least 0.8, and the runner-up must trail by at least 0.1. Otherwise the command goes to the model.
+When a phrase could also be a request, it goes to the model. A slow answer costs less than text typed into the wrong place:
+
+- Only `type` types unquoted text. `write` types only quoted text, so `write an email to Bob about the invoice` goes to the model.
+- Text or a value that describes what to write instead of being it goes to the model. This is text of more than one word that starts with `a`, `an`, `the`, `this`, `that`, `these`, `those`, `my`, `your`, `his`, `her`, `their`, `our`, `some`, `me`, `up`, `out`, `what`, `whatever`, `today's`, `tomorrow's`, `yesterday's`, `it`, `them`, `something`, `anything` or `everything`, and the single words `it`, `this`, `that`, `them`, `something`, `anything`, `everything` and `whatever`. Examples: `type a reply to Sam`, `type up the notes`, `type the password`, `type it again`, `enter my email in the email field`, `set the title to something catchy`. Quote the text to type it as written: `type "my name is Sam"`.
+- `find` and `search` search the page only when the phrase says so (`on this page`, `in the document`, quotes after `find`). `find cheap flights` and `search for cats` go to the model.
+- `open`, `launch`, `start` and `switch to` take app names only. Names with words like `next`, `latest`, `new`, `this`, `tab` or `mode` go to the model: `switch to dark mode`, `open the latest invoice`. So does `start` before an `-ing` word (`start recording`); `open Snipping Tool` still opens the app.
+
+`"ghost": true` sends no synthetic input. Tier 0 phrases that type, press keys, use a shortcut, scroll or search the page reply `needs_model` with a `detail` saying that Ghost mode cannot type, press keys or scroll with real input. Opening apps and URLs still runs, and tier 1 element actions run without the input fallback.
+
+Tier 1 phrases have the shape `<verb> <target>`. The verbs are `click`, `press`, `tap`, `hit`, `select`, `choose`, `check`, `uncheck`, `toggle`, `focus`, `open` (when the target matches an element) and `expand`. The form `set <target> to <value>` (also `fill <target> with <value>` and `enter <value> in <target>`) is supported too. Plain English that only looks like these goes to the model: `check out ...`, `check on ...`, `check for ...`, `check my ...`, `check if ...` (also `whether`, `how`, `what`, `why`), and `set a ...`, `set an ...`, `set up ...`. The target must resolve with a score of at least 0.8, and the runner-up must trail by at least 0.1. Otherwise the command goes to the model.
+
+When the best match is good enough but others are within 0.1 of it, the `detail` says how many elements match and names up to five of them by id, role and label. The reply also carries the `rev` of the snapshot those ids belong to. The model can then `act` on one (with that `rev`) without another `find`. An `open <x>` with several matching elements opens the app instead.
 
 A match is never called unique in a window that was read only in part (`complete` false). If only the node budget cut the read short, tier 1 reads the window once more with up to 2000 nodes and a 1.5 s budget. If the read stopped for another reason, or the bigger read is still incomplete, the command goes to the model with a `"detail"` saying so. A `set` whose read-back differs replies `delivery` `unverified` with `verified`, `observed` and a `say` like `Set Title, but it reads Q4`.
 
@@ -219,6 +234,8 @@ Synthetic input, live mode.
 ```
 
 Coordinates are screen pixels. If both `x` and `y` are within 0..1, they are treated as fractions of the screen.
+
+`scroll` takes `dx` and `dy` in wheel notches (lines), each clamped to -1000..1000. `dy > 0` scrolls up, `dy < 0` down, `dx > 0` right and `dx < 0` left. Without `x` and `y` it scrolls at the centre of the front window. Every backend keeps these signs: macOS posts line-unit `CGEvent` wheel events, Windows posts `WHEEL_DELTA` per notch, and X11 clicks buttons 4 (up), 5 (down), 6 (left) and 7 (right) once per notch, at most 100 times per axis.
 
 The reply is `{"ok":true,"delivery":"unverified"}`. `rev` works as for `act`.
 
@@ -255,9 +272,9 @@ Before every step the engine checks the emergency stop. Once it is on, the batch
 {"ok":true,"halted":true}
 ```
 
-`halt` turns on the emergency stop. Until `resume`, every `act`, `input`, `do` and `batch` fails at once with code `halted`. A call already under way checks again before each batch step, after reading the window and before acting, and before each synthetic event of an input fallback. `snapshot`, `find`, `probe`, `classify` and `config` still work.
+`halt` turns on the emergency stop. Until `resume`, every `act`, `input`, `do` and `batch` fails at once with code `halted`. A call already under way checks again before each batch step, after reading the window and before acting, and before each synthetic event it posts (an input fallback, or the shortcut and the text of a tier 0 find). `snapshot`, `find`, `probe`, `classify` and `config` still work.
 
-The stop is process-wide and safe to set from any thread. The app's stop button and double Esc call `halt` without taking the lock that serializes other calls, because a long batch may be running. `halt` and `resume` are not allowed inside a batch.
+The stop is process-wide and safe to set from any thread. `halt` and `resume` may be called at any time from any thread without the lock that serializes other calls, because they only touch an atomic latch. The app's stop button and double Esc rely on this, because a long batch may be running. All other calls must not overlap. `halt` and `resume` are not allowed inside a batch.
 
 ### `classify`
 

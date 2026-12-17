@@ -627,6 +627,9 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
             if self.globalEscMonitor == nil {
                 self.globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
                     guard ev.keyCode == 53 else { return }
+                    // Escape keys the engine posts carry its tag ("VOUY"); only
+                    // the user's own double Esc stops a run.
+                    if let cg = ev.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == 0x564F5559 { return }
                     let now = Date().timeIntervalSince1970
                     if now - self.lastEscTime < 0.48 {
                         self.lastEscTime = 0

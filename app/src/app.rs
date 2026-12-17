@@ -959,6 +959,12 @@ impl VouyApp {
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.route_tried.clear();
         }
+        // A message the user sends now lifts the desktop emergency stop
+        // (Glide's Stop or double Esc), so computer_use works again. Queued
+        // messages, retries and scheduled runs do not: they may predate the
+        // stop. A thread, because it waits for an engine call still running.
+        let stops = crate::glide_native::stops();
+        std::thread::spawn(move || crate::glide_native::resume_for(stops));
         self.start_turn(sid, json!(prompt), cx);
         cx.notify();
     }

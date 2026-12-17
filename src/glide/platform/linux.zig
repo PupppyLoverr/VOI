@@ -1077,6 +1077,22 @@ test "live: gtk3-widget-factory over AT-SPI and XTest" {
         try t.expect(try Live.waitFor(io, toggle, "checked", want));
     }
 
+    // Wheel: over a horizontal scale, dx > 0 scrolls right (the value goes
+    // up) and dx < 0 left, as on the other backends.
+    if (s.find(.slider, "", true)) |scale| if (scale.bounds.w > scale.bounds.h) {
+        const cx = scale.bounds.centerX();
+        const cy = scale.bounds.centerY();
+        try perform(scale.handle, .set_value, "50");
+        try t.expect(try Live.waitValue(io, scale, "50"));
+        try input(.{ .scroll = .{ .x = cx, .y = cy, .dx = 1 } });
+        try t.expect(try Live.waitNumber(io, scale.handle, 50, .above));
+        try perform(scale.handle, .set_value, "50");
+        try t.expect(try Live.waitValue(io, scale, "50"));
+        try input(.{ .scroll = .{ .x = cx, .y = cy, .dx = -1 } });
+        try t.expect(try Live.waitNumber(io, scale.handle, 50, .below));
+        std.debug.print("input scroll right and left: ok\n", .{});
+    };
+
     // Keys and text into the focused entry, including characters the US
     // layout lacks (remapped onto a spare keycode).
     try perform(entry.handle, .focus, "");
@@ -1153,6 +1169,18 @@ const Live = struct {
             if (l.same(old, old.role)) |n| if (@field(n.states, field) == want) {
                 std.debug.print("  state visible after {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
                 return true;
+            };
+            try std.Io.sleep(io, .fromMicroseconds(10_000), .awake);
+        }
+        return false;
+    }
+
+    /// Re-reads the value of `handle` until it is a number above or below `from`.
+    fn waitNumber(io: std.Io, handle: usize, from: f64, want: enum { above, below }) !bool {
+        var buf: [64]u8 = undefined;
+        for (0..40) |_| {
+            if (readValue(handle, &buf)) |v| if (parseNumber(v)) |x| {
+                if (if (want == .above) x > from else x < from) return true;
             };
             try std.Io.sleep(io, .fromMicroseconds(10_000), .awake);
         }

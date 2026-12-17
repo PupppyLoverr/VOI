@@ -42,6 +42,8 @@ pub var on_perform: ?*const fn () void = null;
 /// Called at the end of each successful `capture` (a stop pressed while a
 /// slow window is read).
 pub var on_capture: ?*const fn () void = null;
+/// Called after each successful `input`.
+pub var on_input: ?*const fn () void = null;
 /// The `deadline_ms` of the last capture.
 pub var last_deadline_ms: u32 = 0;
 /// What `readValue` returns: the last value set (`echo`), nothing, or this.
@@ -71,6 +73,7 @@ pub fn reset() void {
     partial = false;
     on_perform = null;
     on_capture = null;
+    on_input = null;
     readback = .echo;
     last_set_len = 0;
     captures = 0;
@@ -155,18 +158,19 @@ pub fn input(ev: backend.InputEvent) backend.Error!void {
         }),
         .text => |t| record("input text \"{s}\"", .{t}),
     }
+    if (on_input) |f| f();
 }
 
+/// Cuts to fit on a character boundary, as the real backends do.
 pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {
     if (handle == 0) return null;
-    const v = switch (readback) {
+    const v = dom.truncateUtf8(switch (readback) {
         .echo => last_set[0..last_set_len],
         .none => return null,
         .fixed => |f| f,
-    };
-    const n = @min(v.len, buf.len);
-    @memcpy(buf[0..n], v[0..n]);
-    return buf[0..n];
+    }, buf.len);
+    @memcpy(buf[0..v.len], v);
+    return buf[0..v.len];
 }
 
 pub fn releaseHandle(handle: usize) void {

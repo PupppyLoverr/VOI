@@ -43,6 +43,8 @@ pub struct GlideStep {
     pub ms: f64,
     pub via: String,
     pub ok: bool,
+    /// The user's stop refused this step: shown as stopped, not failed.
+    pub stopped: bool,
 }
 
 #[derive(Clone)]
@@ -184,6 +186,8 @@ struct GlideJob {
     speak: bool,
     confirm: bool,
     resume: Option<(Value, String)>,
+    /// `glide_native::stops()` when the user made this request.
+    stops: u64,
 }
 
 struct GlideRequest {
@@ -199,6 +203,16 @@ struct GlideOutcome {
     error: Option<String>,
     model_calls: u32,
     confirm: Option<GlideConfirm>,
+    /// The user's emergency stop ended the request.
+    stopped: bool,
+}
+
+impl GlideOutcome {
+    /// The request ended because the user stopped desktop control. This is
+    /// not an error, and the model never hears about it.
+    fn stopped(model_calls: u32) -> Self {
+        Self { say: tr("Stopped."), model_calls, stopped: true, ..Default::default() }
+    }
 }
 
 /// A model reply in the DOM loop.
@@ -214,6 +228,8 @@ enum Local {
     Confirm(String),
     /// The engine refused for safety; the model must not look for a way round.
     Blocked(String),
+    /// The user stopped desktop control; nothing goes to the model.
+    Stopped,
     Model,
 }
 
@@ -649,6 +665,8 @@ fn result_line(action: &Value, reply: &Result<Value, String>) -> String {
             }
             line
         }
+        // The DOM loop reads the screen again after every reply.
+        Ok(_) if stale_snapshot(reply) => format!("{head}: not run: the screen changed since that snapshot; use the ids from the screen update below"),
         Ok(r) => format!(
             "{head}: failed ({}): {}",
             r["code"].as_str().unwrap_or("error"),
@@ -656,6 +674,16 @@ fn result_line(action: &Value, reply: &Result<Value, String>) -> String {
         ),
         Err(e) => format!("{head}: failed: {e}"),
     }
+}
+
+/// True when the engine refused because the user stopped desktop control.
+fn stopped_by_user(reply: &Result<Value, String>) -> bool {
+    matches!(reply, Ok(r) if !crate::glide_native::ok(r) && crate::glide_native::code(r) == "halted")
+}
+
+/// True when the engine refused ids from an older snapshot.
+fn stale_snapshot(reply: &Result<Value, String>) -> bool {
+    matches!(reply, Ok(r) if !crate::glide_native::ok(r) && crate::glide_native::code(r) == "stale")
 }
 
 /// The metrics row for an engine call.
@@ -668,7 +696,7 @@ fn action_step(tier: Option<u8>, label: &str, reply: &Result<Value, String>, wal
         ),
         Err(_) => (false, wall_ms, String::new()),
     };
-    GlideStep { tier, op: label.to_string(), ms, via, ok }
+    GlideStep { tier, op: label.to_string(), ms, via, ok, stopped: stopped_by_user(reply) }
 }
 
 fn read_step(snap: &Value) -> GlideStep {
@@ -680,7 +708,7 @@ fn read_step(snap: &Value) -> GlideStep {
         let read = if app.is_empty() { tr("Read screen") } else { crate::tf!("Read {app}", app = app) };
         format!("{read} · {}", crate::tf!("{n} elements", n = nodes))
     };
-    GlideStep { tier: None, op, ms: snap["ms"].as_f64().unwrap_or(0.0), via: String::new(), ok: true }
+    GlideStep { tier: None, op, ms: snap["ms"].as_f64().unwrap_or(0.0), via: String::new(), ok: true, stopped: false }
 }
 
 fn model_step(screenshot: bool, ms: f64, raw: &str) -> GlideStep {
@@ -690,6 +718,7 @@ fn model_step(screenshot: bool, ms: f64, raw: &str) -> GlideStep {
         ms,
         via: "model".into(),
         ok: !model_failed(raw),
+        stopped: false,
     }
 }
 
@@ -714,7 +743,9 @@ fn step_line(step: &GlideStep) -> String {
     if step.via == "input" {
         parts.push(tr("input"));
     }
-    if !step.ok {
+    if step.stopped {
+        parts.push(tr("stopped"));
+    } else if !step.ok {
         parts.push(tr("failed"));
     }
     parts.join(" · ")
@@ -740,6 +771,7 @@ fn local_outcome(reply: &Result<Value, String>, text: &str) -> Local {
                 Local::Confirm(if msg.is_empty() { tr("This step can't be undone. Continue?") } else { msg.to_string() })
             }
             Some("blocked") => Local::Blocked(if msg.is_empty() { tr("Glide can't do that here.") } else { msg.to_string() }),
+            Some("halted") => Local::Stopped,
             _ => Local::Model,
         };
     }
@@ -768,6 +800,7 @@ fn local_outcome(reply: &Result<Value, String>, text: &str) -> Local {
         ms: r["ms"].as_f64().unwrap_or(0.0),
         via: steps.first().and_then(|st| st["via"].as_str()).unwrap_or("").to_string(),
         ok: true,
+        stopped: false,
     };
     Local::Done { say, step }
 }
@@ -1114,6 +1147,11 @@ fn execute_action(action: &Value, gates: &[Value], halo: Option<(f64, f64, bool)
 
 async fn run_glide_job(this: WeakEntity<VouyApp>, cx: &mut AsyncApp, job: GlideJob) {
     let started = Instant::now();
+    // A new request lifts the emergency stop, before its first engine call.
+    // This waits for a call still running from before the stop, and does
+    // nothing if the user stopped again since sending.
+    let seen = job.stops;
+    bg(cx, move || crate::glide_native::resume_for(seen)).await;
     let Some(outcome) = glide_agent(&this, cx, &job).await else { return };
     finish_glide(&this, cx, &job, outcome, elapsed_ms(started));
 }
@@ -1133,6 +1171,9 @@ async fn glide_agent(this: &WeakEntity<VouyApp>, cx: &mut AsyncApp, job: &GlideJ
         let started = Instant::now();
         let reply = bg(cx, move || crate::computer::glide_step(&run)).await;
         push_step(this, cx, job.req_gen, action_step(Some(2), &label, &reply, elapsed_ms(started)));
+        if stopped_by_user(&reply) {
+            return Some(GlideOutcome::stopped(0));
+        }
         let note = format!("The user confirmed this action and Glide ran it: {}", result_line(&confirmed, &reply));
         return match read_snapshot(cx, false).await {
             Some(snap) => dom_loop(this, cx, job, snap, Some(note)).await,
@@ -1168,6 +1209,10 @@ async fn glide_agent(this: &WeakEntity<VouyApp>, cx: &mut AsyncApp, job: &GlideJ
                 speak: job.speak,
             };
             return Some(GlideOutcome { say: message, confirm: Some(confirm), ..Default::default() });
+        }
+        Local::Stopped => {
+            push_step(this, cx, job.req_gen, action_step(None, &clip(&job.text, 40), &reply, 0.0));
+            return Some(GlideOutcome::stopped(0));
         }
         Local::Model => {}
     }
@@ -1205,6 +1250,9 @@ async fn dom_loop(
         if !is_current(this, cx, job.req_gen) {
             return None;
         }
+        if crate::glide_native::is_halted() {
+            return Some(GlideOutcome::stopped(out.model_calls));
+        }
         if let Some(text) = take_steer(this, cx, job.req_gen) {
             visual |= is_visual_question(&text);
             transcript.push_str(&format!("User update (newest instruction; follow it): {text}\n"));
@@ -1235,6 +1283,9 @@ async fn dom_loop(
             return Some(out);
         }
         transcript.push_str(&format!("Your step {step} reply: {}\nResults:\n", plan_json(&plan)));
+        // Set when an action named an old snapshot: the rest of the plan was
+        // made for that screen too, so it is skipped and the model looks again.
+        let mut stale = false;
         for action in &plan.actions {
             if !is_current(this, cx, job.req_gen) {
                 return None;
@@ -1267,7 +1318,17 @@ async fn dom_loop(
                 return Some(out);
             };
             push_step(this, cx, job.req_gen, action_step(Some(tier), &label, &reply, elapsed_ms(started)));
+            // The user's stop ends the request here; the model is not told,
+            // so it cannot look for a way round it.
+            if stopped_by_user(&reply) {
+                return Some(GlideOutcome::stopped(out.model_calls));
+            }
             transcript.push_str(&format!("- {}\n", result_line(&prepared, &reply)));
+            if stale_snapshot(&reply) {
+                stale = true;
+                transcript.push_str("- The remaining actions were skipped.\n");
+                break;
+            }
             if prepared["op"] == "snapshot"
                 && let Ok(r) = &reply
                 && crate::glide_native::ok(r)
@@ -1277,7 +1338,7 @@ async fn dom_loop(
             }
             cx.background_executor().timer(Duration::from_millis(40)).await;
         }
-        if plan.done {
+        if plan.done && !stale {
             return Some(out);
         }
 
@@ -1354,6 +1415,9 @@ async fn legacy_turn(this: &WeakEntity<VouyApp>, cx: &mut AsyncApp, job: &GlideJ
         if !gated {
             push_step(this, cx, job.req_gen, action_step(Some(tier), &label, &reply, elapsed_ms(started)));
         }
+        if stopped_by_user(&reply) {
+            return Some(GlideOutcome::stopped(out.model_calls));
+        }
         match reply {
             Ok(r) if crate::glide_native::ok(&r) => {}
             Ok(r) if gated => {
@@ -1381,9 +1445,10 @@ async fn legacy_turn(this: &WeakEntity<VouyApp>, cx: &mut AsyncApp, job: &GlideJ
 /// Text sent while a request ran, to handle once it ends. When the request
 /// ends on a new confirmation, that text was sent before the user saw it, so
 /// a "yes" in it must not approve the step. A "no" or a new instruction still
-/// drops the pending step.
-fn queued_text(steer: Option<String>, confirm_pending: bool) -> Option<String> {
-    steer.filter(|text| !(confirm_pending && confirm_reply(text) == Some(true)))
+/// drops the pending step. After the user's stop nothing queued runs: a new
+/// request would lift the stop.
+fn queued_text(steer: Option<String>, confirm_pending: bool, stopped: bool) -> Option<String> {
+    steer.filter(|text| !stopped && !(confirm_pending && confirm_reply(text) == Some(true)))
 }
 
 fn finish_glide(this: &WeakEntity<VouyApp>, cx: &mut AsyncApp, job: &GlideJob, outcome: GlideOutcome, total_ms: f64) {
@@ -1401,7 +1466,7 @@ fn finish_glide(this: &WeakEntity<VouyApp>, cx: &mut AsyncApp, job: &GlideJob, o
             None if outcome.say.trim().is_empty() => tr("Done."),
             None => outcome.say,
         };
-        let next = queued_text(app.glide.steer.take(), outcome.confirm.is_some());
+        let next = queued_text(app.glide.steer.take(), outcome.confirm.is_some(), outcome.stopped);
         app.glide.confirm = outcome.confirm;
         if job.speak && app.glide.voice_live && next.is_none() {
             let spoken = strip_markdown_for_speech(&text);
@@ -1429,7 +1494,7 @@ fn step_rows(steps: &[GlideStep], total: Option<(f64, u32)>, t: &Theme) -> gpui:
             div()
                 .text_size(px(11.5))
                 .line_height(px(16.))
-                .text_color(if step.ok { t.faint } else { t.danger })
+                .text_color(if step.ok || step.stopped { t.faint } else { t.danger })
                 .child(step_line(step)),
         );
     }
@@ -1526,6 +1591,10 @@ impl VouyApp {
     }
 
     pub fn close_glide_hud(&mut self, cx: &mut Context<Self>) {
+        // Closing while a request runs abandons it; stop what it is doing too.
+        if self.glide.busy {
+            crate::glide_native::halt();
+        }
         self.glide.hud_open = false;
         self.glide.screen_frame = None;
         self.glide.screen_path = None;
@@ -1587,6 +1656,10 @@ impl VouyApp {
             }
         } else if s.speaking || (s.voice_live && now_ms() - s.reply_at_ms < 4000) {
             last_reply().unwrap_or_else(|| tr("Speaking…"))
+        } else if crate::glide_native::is_halted() {
+            // Stays until a new request, so the user can see why nothing moves.
+            let stopped = tr("Stopped");
+            if s.voice_live { format!("{stopped} · {}", tr(if dictating { "Dictation" } else { "Listening…" })) } else { stopped }
         } else if s.voice_live {
             tr(if dictating { "Dictation" } else { "Listening…" })
         } else {
@@ -1976,8 +2049,16 @@ impl VouyApp {
     }
 
     /// Stops the running request (and any pending confirmation) but keeps
-    /// voice and the live screen view on.
+    /// voice and the live screen view on. The Stop button, double Esc and the
+    /// HUD's stop, and turning Glide off, all come here.
+    ///
+    /// It also turns on the engine's emergency stop, at once and without the
+    /// call lock, so an action under way stops at its next check. That stop is
+    /// process-wide, so it covers the coding agent's computer use too. It
+    /// holds until the user starts a new Glide request or sends the agent a
+    /// message.
     pub fn cancel_glide_request(&mut self, cx: &mut Context<Self>) {
+        crate::glide_native::halt();
         let was_busy = self.glide.busy;
         self.glide.busy = false;
         self.glide.speaking = false;
@@ -1987,6 +2068,8 @@ impl VouyApp {
         if was_busy {
             let steps = std::mem::take(&mut self.glide.steps);
             self.glide.push_turn(GlideTurn { steps, ..GlideTurn::reply(tr("Stopped.")) });
+            // So the HUD shows "Stopped." even while it listens.
+            self.glide.reply_at_ms = now_ms();
         }
         #[cfg(target_os = "linux")]
         crate::linux_voice::stop_speaking();
@@ -2047,6 +2130,9 @@ impl VouyApp {
     }
 
     fn start_glide(&mut self, req: GlideRequest, cx: &mut Context<Self>) {
+        // A new request from the user lifts the emergency stop; the job does
+        // it (see `run_glide_job`).
+        let stops = crate::glide_native::stops();
         #[cfg(target_os = "linux")]
         crate::linux_voice::stop_speaking();
         preview::voice_stop_speaking();
@@ -2078,6 +2164,7 @@ impl VouyApp {
             speak: req.speak,
             confirm: req.confirm,
             resume: req.resume,
+            stops,
         };
         cx.spawn(async move |this, cx| run_glide_job(this, cx, job).await).detach();
         cx.notify();
@@ -2396,6 +2483,23 @@ impl VouyApp {
             );
         }
 
+        // The emergency stop holds until a new request; say so plainly.
+        if !s.busy && crate::glide_native::is_halted() {
+            feed_col = feed_col.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Stopped")))
+                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Desktop control is off until you send a new instruction."))),
+            );
+        }
+
         if let Some(err) = s.voice_error.as_deref() {
             feed_col = feed_col.child(
                 div()
@@ -2614,11 +2718,13 @@ mod tests {
 
     #[test]
     fn queued_yes_never_approves_an_unseen_step() {
-        assert_eq!(queued_text(Some("yes".into()), true), None);
-        assert_eq!(queued_text(Some("yes".into()), false).as_deref(), Some("yes"));
-        assert_eq!(queued_text(Some("cancel".into()), true).as_deref(), Some("cancel"));
-        assert_eq!(queued_text(Some("click save instead".into()), true).as_deref(), Some("click save instead"));
-        assert_eq!(queued_text(None, true), None);
+        assert_eq!(queued_text(Some("yes".into()), true, false), None);
+        assert_eq!(queued_text(Some("yes".into()), false, false).as_deref(), Some("yes"));
+        assert_eq!(queued_text(Some("cancel".into()), true, false).as_deref(), Some("cancel"));
+        assert_eq!(queued_text(Some("click save instead".into()), true, false).as_deref(), Some("click save instead"));
+        assert_eq!(queued_text(None, true, false), None);
+        // After the user's stop, queued text would lift it, so it is dropped.
+        assert_eq!(queued_text(Some("click save instead".into()), false, true), None);
     }
 
     #[test]
@@ -2675,6 +2781,28 @@ mod tests {
         assert!(engine.message.starts_with("\"Delete\""));
         let own = action_confirm("t".into(), "press Send".into(), json!({}), None, false);
         assert_eq!(own.message, "Glide wants to press Send. Continue?");
+    }
+
+    #[test]
+    fn a_stop_is_shown_as_stopped_and_never_reaches_the_model() {
+        let halted: Result<Value, String> = Ok(json!({"ok": false, "code": "halted", "error": "stopped by the user (emergency stop); nothing runs until the user resumes", "delivery": "not_delivered", "ms": 0.2}));
+        assert!(matches!(local_outcome(&halted, "click send"), Local::Stopped));
+        let step = action_step(Some(2), "press Send", &halted, 1.0);
+        assert!(step.stopped && !step.ok);
+        assert_eq!(step_line(&step), "Tier 2 · press Send · <1 ms · stopped");
+        let failed = action_step(Some(2), "press Send", &Ok(json!({"ok": false, "code": "action_failed"})), 3.0);
+        assert!(!failed.stopped);
+        assert!(step_line(&failed).ends_with("failed"));
+        let out = GlideOutcome::stopped(2);
+        assert!(out.stopped && out.error.is_none() && out.confirm.is_none());
+        assert_eq!((out.say.as_str(), out.model_calls), ("Stopped.", 2));
+
+        // A stale refusal tells the model to use the new ids.
+        let stale: Result<Value, String> = Ok(json!({"ok": false, "code": "stale", "error": "snapshot rev 3 is out of date (now rev 5)"}));
+        assert!(stale_snapshot(&stale) && !stopped_by_user(&stale));
+        let line = result_line(&json!({"op": "act", "id": "e5", "action": "press", "rev": 3}), &stale);
+        assert!(line.contains("not run: the screen changed"), "{line}");
+        assert!(matches!(local_outcome(&stale, "x"), Local::Model));
     }
 
     #[test]

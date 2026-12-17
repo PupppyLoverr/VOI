@@ -126,6 +126,8 @@ const Ctx = struct {
     }
 };
 
+const ghost_detail = "ghost mode cannot type, press keys or scroll with real input; use element actions (act) instead";
+
 /// How an element action may be carried out.
 pub const Mode = struct {
     /// Force synthetic input.
@@ -408,6 +410,16 @@ pub fn Engine(comptime P: type) type {
             return P.input(ev);
         }
 
+        /// `post` for tier 0: on failure writes the reply and returns false.
+        fn send(c: *Ctx, ev: backend.InputEvent, what: []const u8) E!bool {
+            post(ev) catch |e| switch (e) {
+                error.Halted => return c.fail(.halted, halted_msg, .{}),
+                error.NeedsConfirm => unreachable,
+                else => |be| return c.backendFail(be, what, P.probe().reason),
+            };
+            return true;
+        }
+
         /// After an element `set_value`, reads the value back when the
         /// backend can (`readValue`). Never for password fields: their
         /// content is not read at all.
@@ -418,8 +430,10 @@ pub fn Engine(comptime P: type) type {
             var buf: [1024]u8 = undefined;
             const got = P.readValue(node.handle, &buf) orelse return out;
             const ws = " \t\r\n";
+            // Backends cut on a character boundary, up to 3 bytes short.
+            const cut = got.len + 3 >= buf.len;
             const ok = std.mem.eql(u8, std.mem.trim(u8, got, ws), std.mem.trim(u8, value, ws)) or
-                (got.len == buf.len and std.mem.startsWith(u8, value, got));
+                (cut and std.mem.startsWith(u8, value, got));
             out.verified = ok;
             if (!ok) out.observed = try dom.cleanText(a, got, 200);
             return out;
@@ -603,6 +617,12 @@ pub fn Engine(comptime P: type) type {
             // handles still work on a window the user no longer looks at.
             const fresh = if (o.get("fresh")) |v| v != .bool or v.bool else true;
             const cmd = phrase.parse(text) orelse return c.needsModel("");
+            // Ghost mode sends no synthetic input. Opening apps and URLs and
+            // element actions still run.
+            if (mode.ghost) switch (cmd) {
+                .scroll, .key, .type_text, .find => return c.needsModel(ghost_detail),
+                .open_app, .open_url, .target => {},
+            };
             switch (cmd) {
                 .open_app => |oa| {
                     // Only when the engine is in use, so a plain "open Safari"
@@ -625,26 +645,26 @@ pub fn Engine(comptime P: type) type {
                 },
                 .scroll => |sc| {
                     const v = self.view(c.gpa) catch |e| return c.backendFail(e, "scroll", P.probe().reason);
-                    if (try c.stopped()) return false;
-                    P.input(.{ .scroll = .{ .x = v.cx, .y = v.cy, .dx = sc.dx, .dy = sc.dy } }) catch |e| return c.backendFail(e, "scroll", P.probe().reason);
+                    if (!try send(c, .{ .scroll = .{ .x = v.cx, .y = v.cy, .dx = sc.dx, .dy = sc.dy } }, "scroll")) return false;
                     const dir = if (sc.dy > 0) "up" else if (sc.dy < 0) "down" else if (sc.dx < 0) "left" else "right";
                     return tierZero(c, false, &.{.{ .action = "scroll", .dx = sc.dx, .dy = sc.dy }}, try say(c, "Scrolled {s}", .{dir}));
                 },
                 .key => |k| {
-                    P.input(.{ .key = .{ .key = k.key, .mods = k.mods } }) catch |e| return c.backendFail(e, "key", P.probe().reason);
+                    if (!try send(c, .{ .key = .{ .key = k.key, .mods = k.mods } }, "key")) return false;
                     const combo = try comboText(c.a, k);
                     return tierZero(c, false, &.{.{ .action = "key", .text = combo }}, try say(c, "Pressed {s}", .{combo}));
                 },
                 .type_text => |t| {
                     const step: StepInfo = .{ .action_name = "type", .value = t };
                     if (try self.gate(c, "", t, confirm, step)) return false;
-                    P.input(.{ .text = t }) catch |e| return c.backendFail(e, "type", P.probe().reason);
+                    if (!try send(c, .{ .text = t }, "type")) return false;
                     return tierZero(c, false, &.{.{ .action = "type", .text = t }}, "Typed the text");
                 },
                 .find => |t| {
                     const k: phrase.Combo = phrase.shortcut("find").?;
-                    P.input(.{ .key = .{ .key = k.key, .mods = k.mods } }) catch |e| return c.backendFail(e, "find", P.probe().reason);
-                    P.input(.{ .text = t }) catch |e| return c.backendFail(e, "find", P.probe().reason);
+                    // `send` checks the stop before each of the two events.
+                    if (!try send(c, .{ .key = .{ .key = k.key, .mods = k.mods } }, "find")) return false;
+                    if (!try send(c, .{ .text = t }, "find")) return false;
                     const combo = try comboText(c.a, k);
                     return tierZero(c, false, &.{ .{ .action = "key", .text = combo }, .{ .action = "type", .text = t } }, try say(c, "Searching for {s}", .{try esc(c, t, 80)}));
                 },
@@ -665,9 +685,17 @@ pub fn Engine(comptime P: type) type {
                 return try c.backendFail(e, "snapshot", P.probe().reason);
             };
             var attempt: u8 = 0;
+            const opts: resolve.Options = .{ .verb = t.verb, .role = t.role };
             while (true) : (attempt += 1) {
-                var out: [4]resolve.Match = undefined;
-                const m = resolve.accept(resolve.rank(s, t.text, .{ .verb = t.verb, .role = t.role }, &out)) orelse return null;
+                var out: [5]resolve.Match = undefined;
+                const top = resolve.rank(s, t.text, opts, &out);
+                const m = resolve.accept(top) orelse {
+                    // Several about equal matches: name them so the model
+                    // can pick one by id. "open X" opens the app instead.
+                    if (soft) return null;
+                    const floor = resolve.tieFloor(top) orelse return null;
+                    return try self.ambiguous(c, s, t.text, opts, top, floor);
+                };
                 // A tree read only in part may hide a second match: read the
                 // whole window once when only the node budget cut it short.
                 if (!s.complete) {
@@ -750,6 +778,32 @@ pub fn Engine(comptime P: type) type {
                 _ = try c.end();
                 return true;
             }
+        }
+
+        /// The needs_model reply when tier 1 found several elements that
+        /// match about equally: how many, and the best five by id, role and
+        /// label, with the `rev` those ids belong to.
+        fn ambiguous(self: *Self, c: *Ctx, s: *const dom.Snapshot, target: []const u8, opts: resolve.Options, top: []const resolve.Match, floor: f32) E!bool {
+            var listed: usize = 0;
+            while (listed < top.len and top[listed].score > floor) listed += 1;
+            const count = @max(listed, resolve.countAbove(s, target, opts, floor));
+            var out: std.Io.Writer.Allocating = .init(c.a);
+            const w = &out.writer;
+            try w.print("{d} elements match \"{s}\":", .{ count, try esc(c, target, 60) });
+            for (top[0..listed], 0..) |m, i| {
+                const n = &s.nodes.items[m.index];
+                try w.print("{s} e{d} {s} \"{s}\"", .{ if (i == 0) "" else ",", n.id, n.role.label(), try esc(c, n.label(), 40) });
+            }
+            if (count > listed) try w.print(" (and {d} more)", .{count - listed});
+            try w.writeAll("; act on one by id");
+            c.handed_off = true;
+            try c.begin(true);
+            try c.field("done", false);
+            try c.field("tier", 2);
+            try c.field("reason", "needs_model");
+            try c.field("detail", out.written());
+            try c.field("rev", self.rev);
+            return c.end();
         }
 
         fn op_input(self: *Self, c: *Ctx, o: *const Object) E!bool {
@@ -1292,9 +1346,14 @@ test "do: tier 0" {
     try expectLog("input key ctrl+shift+t\n");
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"type Hello there\"}", &.{"\"text\":\"Hello there\""});
     try expectLog("input text \"Hello there\"\n");
-    try expectReply(&e, "{\"op\":\"do\",\"text\":\"find budget\"}", &.{"Searching for budget"});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"find budget on this page\"}", &.{"Searching for budget"});
     try testing.expect(std.mem.endsWith(u8, fake.logged(), "f\ninput text \"budget\"\n"));
     fake.clearLog();
+    // Requests that only sound like commands type nothing.
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"write an email to Bob about the invoice\"}", &.{"\"reason\":\"needs_model\""});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"write email to Bob about the invoice\"}", &.{"\"reason\":\"needs_model\""});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"find cheap flights\"}", &.{"\"reason\":\"needs_model\""});
+    try expectLog("");
     fake.open_error = error.NotFound;
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"launch Nonexistent\"}", &.{ "\"done\":false", "\"reason\":\"needs_model\"", "no app named" });
     fake.open_error = error.PermissionDenied;
@@ -1350,6 +1409,56 @@ test "do: tier 1" {
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\",\"ghost\":true,\"live\":true}", &.{"\"code\":\"bad_request\""});
     fake.capture_error = error.PermissionDenied;
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\",\"fresh\":true}", &.{"\"code\":\"permission\""});
+}
+
+test "do: ghost mode sends no synthetic input" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    const real_input = [_][]const u8{ "type hello", "press enter", "copy", "scroll down", "scroll right", "find budget on this page", "find" };
+    for (real_input) |text| {
+        const req = try std.fmt.allocPrint(testing.allocator, "{{\"op\":\"do\",\"text\":\"{s}\",\"ghost\":true}}", .{text});
+        defer testing.allocator.free(req);
+        try expectReply(&e, req, &.{ "\"done\":false", "\"reason\":\"needs_model\"", "\"detail\":\"ghost mode cannot type, press keys or scroll" });
+    }
+    try expectLog("");
+    try testing.expectEqual(@as(usize, 0), fake.captures);
+    // Live mode still sends them.
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"type hello\"}", &.{"\"done\":true"});
+    try expectLog("input text \"hello\"\n");
+    // Opening apps and URLs and element actions are not input.
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"open Safari\",\"ghost\":true}", &.{"\"done\":true"});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"go to example.com\",\"ghost\":true}", &.{"\"done\":true"});
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\",\"ghost\":true}", &.{ "\"done\":true", "\"via\":\"element\"" });
+    try expectLog("open_app Safari\nopen_url https://example.com\nperform press \"Export PDF\"\n");
+    // An element that refuses gets no click in ghost mode.
+    fake.action_errors.set(.press, error.Unsupported);
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click export pdf\",\"ghost\":true}", &.{"\"code\":\"unsupported\""});
+    try expectLog("");
+}
+
+test "do: several equal matches are named by id" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    var nodes: [8]dom.Node = undefined;
+    nodes[0] = .{ .role = .window, .name = "Widgets", .bounds = .{ .w = 800, .h = 600 } };
+    nodes[1] = .{ .role = .radio, .name = "Page 2", .parent = 0, .depth = 1, .actions = .{ .toggle = true } };
+    for (nodes[2..]) |*n| n.* = .{ .role = .tab, .name = "page 2", .parent = 0, .depth = 1, .actions = .{ .select = true } };
+    fake.nodes = nodes[0..6];
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click Page 2\"}", &.{
+        "\"done\":false",
+        "\"reason\":\"needs_model\"",
+        "\"detail\":\"5 elements match \\\"Page 2\\\": e2 radio \\\"Page 2\\\", e3 tab \\\"page 2\\\", e4 tab \\\"page 2\\\", e5 tab \\\"page 2\\\", e6 tab \\\"page 2\\\"; act on one by id\"",
+        "; act on one by id\",\"rev\":",
+    });
+    fake.nodes = &nodes;
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click Page 2\"}", &.{ "\"detail\":\"7 elements match", "e6 tab \\\"page 2\\\" (and 2 more); act on one by id\"" });
+    try expectLog("");
+    // No match at all has no detail; a single match acts.
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click the purple elephant\"}", &.{"{\"ok\":true,\"done\":false,\"tier\":2,\"reason\":\"needs_model\"}"});
+    fake.nodes = nodes[0..3];
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click Page 2\"}", &.{"\"detail\":\"2 elements match"});
+    fake.nodes = nodes[0..2];
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"click Page 2\"}", &.{"Pressed Page 2"});
 }
 
 test "input" {
@@ -1549,6 +1658,14 @@ test "delivery and set_value readback" {
     fake.readback = .{ .fixed = "Q4 F\x00" };
     try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"Q4 Final\"}", &.{"\"delivery\":\"unverified\",\"verified\":false,\"observed\":\"Q4 F"});
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"set title to Q4 Final\"}", &.{ "\"delivery\":\"unverified\"", "Set Title, but it reads Q4 F" });
+    // A long value is read back cut to the buffer on a character boundary:
+    // 1023 bytes of three-byte characters is its start, not a mismatch.
+    const long = repeat("\u{20ac}", 400);
+    fake.readback = .{ .fixed = long };
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"" ++ long ++ "\"}", &.{"\"delivery\":\"delivered\",\"verified\":true}"});
+    fake.readback = .{ .fixed = repeat("\u{20ac}", 339) };
+    try expectReply(&e, "{\"op\":\"act\",\"id\":\"e4\",\"action\":\"set_value\",\"value\":\"" ++ long ++ "\"}", &.{"\"verified\":false"});
+    fake.readback = .{ .fixed = "Q4 F\x00" };
     // A password field is never read back.
     try expectReply(&e, "{\"op\":\"act\",\"id\":\"e5\",\"action\":\"set_value\",\"value\":\"secret\"}", &.{"\"delivery\":\"delivered\"}"});
     fake.readback = .none;
@@ -1559,6 +1676,16 @@ test "delivery and set_value readback" {
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"press enter\"}", &.{"\"delivery\":\"unverified\""});
     try expectReply(&e, "{\"op\":\"do\",\"text\":\"open Safari\"}", &.{"\"delivery\":\"delivered\""});
     try expectReply(&e, "{\"op\":\"find\",\"query\":\"zzz\",\"limit\":\"x\"}", &.{"\"error\":\"limit must be a number\"}"});
+}
+
+/// `s` written `n` times.
+fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    return comptime blk: {
+        var out: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+        const final = out;
+        break :blk &final;
+    };
 }
 
 fn pressStop() void {
@@ -1632,6 +1759,14 @@ test "halt stops everything that acts until resume" {
     }
     try expectLog("");
     fake.on_capture = null;
+    // Between the find shortcut and the text of a tier 0 find.
+    try exec(&e, "{\"op\":\"resume\"}");
+    fake.on_input = &pressStop;
+    try expectReply(&e, "{\"op\":\"do\",\"text\":\"find budget on this page\"}", &.{ "\"code\":\"halted\"", "\"delivery\":\"not_delivered\"" });
+    try testing.expect(std.mem.indexOf(u8, fake.logged(), "input text") == null);
+    try testing.expect(std.mem.endsWith(u8, fake.logged(), "f\n"));
+    fake.clearLog();
+    fake.on_input = null;
     // The batch ops list keeps them out of a model's plan.
     try exec(&e, "{\"op\":\"resume\"}");
     try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"resume\"}]}", &.{"not allowed in a batch"});

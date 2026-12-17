@@ -35,6 +35,44 @@ pub fn accept(top: []const Match) ?Match {
     return top[0];
 }
 
+/// When `accept` refuses a good best match because the runner-up is too
+/// close, the score a match must beat to count as a tie with the best.
+/// Null when `accept` takes the best or nothing matches well enough.
+pub fn tieFloor(top: []const Match) ?f32 {
+    if (top.len < 2 or top[0].score < accept_score - 1e-4) return null;
+    const floor = top[0].score - accept_margin + 1e-4;
+    return if (top[1].score > floor) floor else null;
+}
+
+/// How many nodes score above `floor` for `target`.
+pub fn countAbove(snap: *const dom.Snapshot, target: []const u8, opts: Options, floor: f32) usize {
+    var tbuf: [128]u8 = undefined;
+    const t = normalize(target, &tbuf);
+    if (t.len == 0) return 0;
+    var n: usize = 0;
+    for (0..snap.nodes.items.len) |i| {
+        if ((candidate(snap.nodes.items, i, t, opts) orelse continue) > floor) n += 1;
+    }
+    return n;
+}
+
+/// Node `i`'s score for the normalized target `t`, or null when it is not a
+/// candidate.
+fn candidate(nodes: []const dom.Node, i: usize, t: []const u8, opts: Options) ?f32 {
+    const node = &nodes[i];
+    if (!node.kept()) return null;
+    // A static text inside a button with the same label is the button.
+    // A control inside a same-named container (a "Settings" link in a
+    // "Settings" window or nav group) is still the control.
+    if (node.parent) |p| {
+        const up = &nodes[p];
+        if (node.label().len > 0 and (up.actions.any() or !node.actions.any()) and
+            std.ascii.eqlIgnoreCase(node.label(), up.label())) return null;
+    }
+    const s = scoreNode(t, node, opts);
+    return if (s < 0.3) null else s;
+}
+
 /// Scores every kept node against `target` and writes the best `out.len` to
 /// `out`, best first. Returns the filled part. Linear in the number of nodes.
 pub fn rank(snap: *const dom.Snapshot, target: []const u8, opts: Options, out: []Match) []Match {
@@ -42,19 +80,8 @@ pub fn rank(snap: *const dom.Snapshot, target: []const u8, opts: Options, out: [
     const t = normalize(target, &tbuf);
     if (t.len == 0 or out.len == 0) return out[0..0];
     var n: usize = 0;
-    const nodes = snap.nodes.items;
-    for (nodes, 0..) |*node, i| {
-        if (!node.kept()) continue;
-        // A static text inside a button with the same label is the button.
-        // A control inside a same-named container (a "Settings" link in a
-        // "Settings" window or nav group) is still the control.
-        if (node.parent) |p| {
-            const up = &nodes[p];
-            if (node.label().len > 0 and (up.actions.any() or !node.actions.any()) and
-                std.ascii.eqlIgnoreCase(node.label(), up.label())) continue;
-        }
-        const s = scoreNode(t, node, opts);
-        if (s < 0.3) continue;
+    for (0..snap.nodes.items.len) |i| {
+        const s = candidate(snap.nodes.items, i, t, opts) orelse continue;
         // Insert into the sorted top list.
         var j = @min(n, out.len - 1);
         if (n == out.len and s <= out[j].score) continue;
@@ -366,4 +393,28 @@ test "resolve picks clear winners and refuses ties" {
     const all = rank(&s, "export", .{}, &out);
     try testing.expect(all.len >= 2);
     for (all[1..], 0..) |m, i| try testing.expect(m.score <= all[i].score);
+}
+
+test "a refused tie says how many match" {
+    var s = try testSnap(testing.allocator, &.{
+        .{ .role = .window, .name = "Widgets" },
+        .{ .role = .radio, .name = "Page 2", .parent = 0, .actions = .{ .press = true } },
+        .{ .role = .tab, .name = "page 2", .parent = 0, .actions = .{ .select = true } },
+        .{ .role = .tab, .name = "page 2", .parent = 0, .actions = .{ .select = true } },
+        .{ .role = .tab, .name = "Page 1", .parent = 0, .actions = .{ .select = true } },
+        .{ .role = .button, .name = "Export PDF", .parent = 0, .actions = .{ .press = true } },
+        .{ .role = .button, .name = "Export PNG", .parent = 0, .actions = .{ .press = true } },
+    });
+    defer s.deinit();
+    var out: [5]Match = undefined;
+    const opts: Options = .{ .verb = .click };
+    const top = rank(&s, "page 2", opts, &out);
+    try testing.expect(accept(top) == null);
+    const floor = tieFloor(top).?;
+    try testing.expectEqual(@as(usize, 3), countAbove(&s, "page 2", opts, floor));
+    try testing.expectEqual(@as(usize, 2), countAbove(&s, "export", opts, tieFloor(rank(&s, "export", opts, &out)).?));
+    // A clear winner and a weak best are not ties.
+    try testing.expect(tieFloor(rank(&s, "export pdf", opts, &out)) == null);
+    try testing.expect(tieFloor(rank(&s, "page 1", opts, &out)) == null);
+    try testing.expect(tieFloor(rank(&s, "nothing like this", opts, &out)) == null);
 }

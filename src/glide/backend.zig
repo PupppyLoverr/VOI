@@ -30,8 +30,9 @@
 //! app) sets `b.snap.complete = false`. Optional, found with `@hasDecl`:
 //!
 //! ```zig
-//! // Re-reads an element's current value into `buf` (cut to fit), or null
-//! // when it cannot be read. Used to verify `set_value`.
+//! // Re-reads an element's current value into `buf` (cut to fit on a
+//! // character boundary), or null when it cannot be read. Used to verify
+//! // `set_value`.
 //! pub fn readValue(handle: usize, buf: []u8) ?[]const u8;
 //! ```
 
@@ -83,6 +84,11 @@ pub const InputEvent = union(enum) {
     move: struct { x: i32, y: i32 },
     click: struct { x: i32, y: i32, button: Button = .left, count: u8 = 1 },
     drag: struct { x: i32, y: i32, to_x: i32, to_y: i32 },
+    /// Wheel input at a point. One unit is one wheel notch (a line):
+    /// `dy > 0` scrolls up, `dy < 0` down, `dx > 0` right, `dx < 0` left.
+    /// Every backend maps this to its own sign (CGEvent's horizontal wheel
+    /// is positive to the left; X11 uses buttons 4 up, 5 down, 6 left,
+    /// 7 right; Windows `MOUSEEVENTF_HWHEEL` is positive to the right).
     scroll: struct { x: i32, y: i32, dx: i32 = 0, dy: i32 = 0 },
     key: struct { key: Key, mods: Modifiers = .{} },
     /// Types literal text (Unicode), not a key combination.
@@ -109,7 +115,9 @@ pub const Probe = struct {
     /// Synthetic input can be posted.
     input: bool = false,
     /// A human-readable reason when something is false, e.g.
-    /// "grant Accessibility in System Settings" or "no AT-SPI bus".
+    /// "grant Accessibility in System Settings" or "no AT-SPI bus". It may
+    /// also be set while everything is true, as a hint: macOS without Screen
+    /// Recording, where some windows read nearly empty.
     reason: []const u8 = "",
 };
 

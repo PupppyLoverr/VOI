@@ -10,6 +10,12 @@
 //! Matching is case-insensitive and ignores politeness ("please", "can you")
 //! and articles. Typed text keeps its original case. Anything that looks like
 //! more than one step ("open Safari and go to github.com") goes to the model.
+//!
+//! When in doubt a phrase goes to the model: a slow answer costs less than
+//! typing a request into a field. Only `type <text>` (or quoted text after
+//! `write`) types, and text that describes what to write rather than being
+//! it ("write an email to Bob", "type a reply to Sam", "enter my email in
+//! the email field") is a request for the model.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -40,8 +46,9 @@ pub const Command = union(enum) {
     open_app: struct { name: []const u8, or_element: bool = false },
     /// A URL or bare domain, as written; add a scheme before opening.
     open_url: []const u8,
-    /// Wheel notches as the backends take them: `dy > 0` scrolls up (content
-    /// moves down), `dy < 0` down, `dx > 0` right.
+    /// Wheel notches as `backend.InputEvent.scroll` takes them: `dy > 0`
+    /// scrolls up (content moves down), `dy < 0` down, `dx > 0` right,
+    /// `dx < 0` left.
     scroll: struct { dx: i32 = 0, dy: i32 = 0 },
     key: Combo,
     type_text: []const u8,
@@ -242,6 +249,24 @@ const relational = [_][]const u8{
     "between", "and",   "or",  "from",  "for",    "about", "to",
 };
 const ordinals = [_][]const u8{ "first", "second", "third", "fourth", "fifth", "1st", "2nd", "3rd", "4th", "5th", "last" };
+/// First words of text that describe what to write instead of being it:
+/// "a reply to Sam", "my address", "the password", "it again".
+const describers = [_][]const u8{
+    "a",     "an",   "my",       "your",    "his",        "her",         "their", "our",
+    "some",  "me",   "up",       "out",     "the",        "this",        "that",  "these",
+    "those", "what", "whatever", "today's", "tomorrow's", "yesterday's",
+} ++ vague;
+/// Words that alone name text instead of being it: "type it", "enter that".
+const vague = [_][]const u8{ "it", "this", "that", "them", "something", "anything", "everything", "whatever" };
+/// Words that describe what to open instead of naming an app: "switch to
+/// the next tab", "open the latest invoice", "start over".
+const not_app = [_][]const u8{
+    "next", "previous",  "prev",     "latest",     "recent", "new",   "other", "another",
+    "this", "that",      "these",    "those",      "over",   "again", "tab",   "tabs",
+    "mode", "something", "anything", "everything",
+} ++ ordinals;
+/// What "find <text> on this page" can name.
+const page_words = [_][]const u8{ "page", "document", "doc", "file", "tab", "site", "website", "webpage" };
 
 /// Parses one command. Returned slices point into `text`.
 pub fn parse(text: []const u8) ?Command {
@@ -274,13 +299,18 @@ pub fn parse(text: []const u8) ?Command {
     const verb = w.at(from);
 
     // Typing keeps the rest of the input verbatim; quoted text is never split.
+    // "write" types only quoted text: unquoted it asks for writing.
     if (oneOf(verb, &.{ "type", "write" }) and from + 1 < w.len) {
-        const payload = w.tail(from + 1);
-        if (unquote(payload)) |q| return .{ .type_text = q };
-        if (multiStep(&w, from + 1, w.len)) return null;
-        if (std.mem.eql(u8, verb, "write") and oneOf(w.at(from + 1), &.{ "a", "an", "the", "me", "my", "some", "him", "her", "them", "us", "back", "down" })) return null;
-        if (valueInTarget(&w, from + 1, to, verb)) |t| return .{ .target = t };
-        return .{ .type_text = payload };
+        const typing = std.mem.eql(u8, verb, "type");
+        var at = from + 1;
+        // "type in hello" types "hello".
+        if (typing and at + 1 < w.len and std.mem.eql(u8, w.at(at), "in")) at += 1;
+        if (unquote(w.tail(at))) |q| return .{ .type_text = q };
+        if (multiStep(&w, at, w.len)) return null;
+        // Text with an "into <field>" that cannot be used is not typed whole.
+        if (intoAt(&w, at, to, verb)) |i| return if (valueInTarget(&w, at, i, to, verb)) |t| .{ .target = t } else null;
+        if (!typing or describesText(&w, at, w.len)) return null;
+        return .{ .type_text = w.tail(at) };
     }
     if (multiStep(&w, from, to)) return null;
 
@@ -305,17 +335,18 @@ pub fn parse(text: []const u8) ?Command {
         return if (appName(&w, at, to)) |n| .{ .open_app = .{ .name = n } } else null;
     }
     if (oneOf(verb, &.{ "open", "launch", "start" }) and from + 1 < to) {
-        if (to - from == 2 and isUrl(w.span(from + 1, to))) return .{ .open_url = w.span(from + 1, to) };
-        const n = appName(&w, from + 1, to) orelse return null;
+        var at = from + 1;
+        // "open up Safari".
+        if (at + 1 < to and std.mem.eql(u8, w.at(at), "up") and !std.mem.eql(u8, verb, "start")) at += 1;
+        if (to - at == 1 and isUrl(w.span(at, to))) return .{ .open_url = w.span(at, to) };
+        // "start recording", "start typing": an activity, not an app. Only
+        // for "start": "open Snipping Tool" and "open Mailspring" are apps.
+        if (std.mem.eql(u8, verb, "start") and std.mem.endsWith(u8, w.at(at), "ing")) return null;
+        const n = appName(&w, at, to) orelse return null;
         return .{ .open_app = .{ .name = n, .or_element = std.mem.eql(u8, verb, "open") } };
     }
 
-    if (std.mem.eql(u8, verb, "find") and from + 1 < to) {
-        const n = to - from - 1;
-        if (n > 4 or oneOf(w.at(from + 1), &.{ "a", "an", "some", "me", "out", "my", "all", "the" })) return null;
-        for (from + 1..to) |i| if (oneOf(w.at(i), &app_stop)) return null;
-        return .{ .find = w.span(from + 1, to) };
-    }
+    if (oneOf(verb, &.{ "find", "search" })) return findPhrase(&w, from, to);
 
     // Tier 1: set <target> to <value>, fill <target> with <value>,
     // enter|fill|put <value> in|into <target>, <verb> <target>.
@@ -323,7 +354,7 @@ pub fn parse(text: []const u8) ?Command {
         const at = w.find(from + 2, to, "to") orelse return null;
         if (at + 1 >= to) return null;
         var t = targetOf(&w, from + 1, at, .set) orelse return null;
-        t.value = unquote(w.span(at + 1, w.len)) orelse w.span(at + 1, w.len);
+        t.value = literalValue(&w, at + 1, w.len) orelse return null;
         return .{ .target = t };
     }
     if (oneOf(verb, &.{ "enter", "fill", "put" })) {
@@ -332,12 +363,12 @@ pub fn parse(text: []const u8) ?Command {
             if (s < to and std.mem.eql(u8, w.at(s), "in")) s += 1;
             if (w.find(s + 1, to, "with")) |at| if (at + 1 < to) {
                 var t = targetOf(&w, s, at, .set) orelse return null;
-                t.value = unquote(w.span(at + 1, w.len)) orelse w.span(at + 1, w.len);
+                t.value = literalValue(&w, at + 1, w.len) orelse return null;
                 return .{ .target = t };
             };
         }
-        if (valueInTarget(&w, from + 1, to, verb)) |t| return .{ .target = t };
-        return null;
+        const i = intoAt(&w, from + 1, to, verb) orelse return null;
+        return if (valueInTarget(&w, from + 1, i, to, verb)) |t| .{ .target = t } else null;
     }
     const tv = tierOneVerb(&w, from, to) orelse return null;
     return .{ .target = targetOf(&w, tv.next, to, tv.verb) orelse return null };
@@ -356,9 +387,10 @@ fn tierOneVerb(w: *const Words, from: usize, to: usize) ?struct { verb: Verb, ne
     return null;
 }
 
-/// `<value> in|into <target>`. For type/write, " in " splits only before a
-/// field-like word ("in the search box"), so "type I'm in the office" types.
-fn valueInTarget(w: *const Words, from: usize, to: usize, verb: []const u8) ?Target {
+/// Where `<value> in|into <target>` splits: the index of the last "in" or
+/// "into". For type/write, " in " splits only before a field-like word ("in
+/// the search box"), so "type I'm in the office" types.
+fn intoAt(w: *const Words, from: usize, to: usize, verb: []const u8) ?usize {
     const typing = oneOf(verb, &.{ "type", "write" });
     var i = to;
     while (i > from + 1) {
@@ -367,19 +399,50 @@ fn valueInTarget(w: *const Words, from: usize, to: usize, verb: []const u8) ?Tar
         const into = std.mem.eql(u8, word, "into");
         if (!into and !std.mem.eql(u8, word, "in")) continue;
         if (typing and !into and !oneOf(w.at(to - 1), &.{ "field", "box", "textbox", "input", "bar", "area" })) continue;
-        var t = targetOf(w, i + 1, to, .set) orelse return null;
-        const v = w.span(from, i);
-        t.value = unquote(v) orelse v;
-        return t;
+        return i;
     }
     return null;
 }
 
-/// The target words `[from, to)` with articles and a trailing role word removed.
+/// `<value> in|into <target>` split at word `i`; null when the target or
+/// the value cannot be used. "write" takes only a quoted value.
+fn valueInTarget(w: *const Words, from: usize, i: usize, to: usize, verb: []const u8) ?Target {
+    var t = targetOf(w, i + 1, to, .set) orelse return null;
+    if (std.mem.eql(u8, verb, "write") and unquote(w.span(from, i)) == null) return null;
+    t.value = literalValue(w, from, i) orelse return null;
+    return t;
+}
+
+/// Words `[from, to)` as a value to enter: unquoted, or null when they
+/// describe the value instead of being it ("my email", "a short bio").
+fn literalValue(w: *const Words, from: usize, to: usize) ?[]const u8 {
+    const v = w.span(from, to);
+    if (unquote(v)) |q| return q;
+    return if (describesText(w, from, to)) null else v;
+}
+
+/// More than one word, starting with a word like "a", "the" or "my"; or a
+/// single word like "it" or "something".
+fn describesText(w: *const Words, from: usize, to: usize) bool {
+    if (to == from + 1) return oneOf(w.at(from), &vague);
+    return to > from + 1 and oneOf(w.at(from), &describers);
+}
+
+/// The target words `[from, to)` with articles and a trailing role word
+/// removed. "my" goes only before a field ("in my email field"): "click my
+/// account" names "My Account".
 fn targetOf(w: *const Words, from_: usize, to_: usize, verb: Verb) ?Target {
     var from = from_;
     var to = to_;
-    while (from < to and oneOf(w.at(from), &.{ "the", "a", "an", "on", "my" })) from += 1;
+    if (from >= to) return null;
+    // "set a reminder to ...", "fill a form with ...", "set up my account
+    // to ...": no particular field.
+    if (verb == .set and oneOf(w.at(from), &.{ "a", "an", "up" })) return null;
+    // "check out the docs", "check on the build", "check my email", "check
+    // if it passed": plain English, not a check box.
+    const not_a_box = [_][]const u8{ "out", "on", "for", "in", "up", "to", "that", "my", "your", "if", "whether", "how", "what", "why" };
+    if ((verb == .check or verb == .uncheck) and oneOf(w.at(from), &not_a_box)) return null;
+    while (from < to and (oneOf(w.at(from), &.{ "the", "a", "an", "on" }) or (verb == .set and std.mem.eql(u8, w.at(from), "my")))) from += 1;
     if (from >= to) return null;
     if (to - from >= 2 and oneOf(w.at(from), &ordinals)) return null;
     var role: ?dom.Role = null;
@@ -472,8 +535,67 @@ fn appName(w: *const Words, from_: usize, to_: usize) ?[]const u8 {
     if (from < to and std.mem.eql(u8, w.at(from), "the")) from += 1;
     if (to > from + 1 and oneOf(w.at(to - 1), &.{ "app", "application" })) to -= 1;
     if (from >= to or to - from > 4) return null;
-    for (from..to) |i| if (oneOf(w.at(i), &app_stop)) return null;
+    for (from..to) |i| if (oneOf(w.at(i), &app_stop) or oneOf(w.at(i), &not_app)) return null;
     return w.span(from, to);
+}
+
+/// Find in page, only when the phrase says so: `find "<text>"`, `find <text>
+/// on this page`, `find on the page <text>`, `search this page for <text>`,
+/// `search for <text> in the document`. A bare "find cheap flights" or
+/// "search for cats" is a request for the model. "find" alone and "find on
+/// this page" press the find shortcut.
+fn findPhrase(w: *const Words, from: usize, to: usize) ?Command {
+    const search = std.mem.eql(u8, w.at(from), "search");
+    var s = from + 1;
+    var e = to;
+    var on_page = false;
+    if (search) {
+        // "search this page for <text>"
+        if (pageRef(w, s, to)) |after| if (after < to and std.mem.eql(u8, w.at(after), "for")) {
+            s = after + 1;
+            on_page = true;
+        };
+        if (!on_page) {
+            if (s >= to or !std.mem.eql(u8, w.at(s), "for")) return null;
+            s += 1;
+        }
+    } else if (s < to and oneOf(w.at(s), &.{ "on", "in" })) {
+        // "find on this page <text>", "find in page <text>"
+        if (pageRef(w, s + 1, to)) |after| {
+            s = after;
+            on_page = true;
+        }
+    }
+    if (!on_page) {
+        // "<text> on|in this page" at the end.
+        var i = e;
+        while (i > s) {
+            i -= 1;
+            if (!oneOf(w.at(i), &.{ "on", "in" })) continue;
+            if (pageRef(w, i + 1, to) == to) {
+                e = i;
+                on_page = true;
+            }
+            break;
+        }
+    }
+    if (s >= e) return if (on_page and !search) .{ .key = shortcut("find").? } else null;
+    const text = w.span(s, e);
+    // Quotes mark text to look for, but "search for" may mean the web.
+    if (!search and e == to) if (unquote(w.tail(s))) |q| return .{ .find = q };
+    if (unquote(text)) |q| return if (on_page) .{ .find = q } else null;
+    if (!on_page or e - s > 8 or describesText(w, s, e)) return null;
+    if (e - s > 1 and oneOf(w.at(s), &.{ "the", "all" })) return null;
+    return .{ .find = text };
+}
+
+/// If words from `from` are "[this|the|current] page" (or document, tab,
+/// ...), the index after them.
+fn pageRef(w: *const Words, from: usize, to: usize) ?usize {
+    var i = from;
+    if (i < to and oneOf(w.at(i), &.{ "this", "the", "current" })) i += 1;
+    if (i < to and oneOf(w.at(i), &page_words)) return i + 1;
+    return null;
 }
 
 /// "and"/"then" followed by another command verb means several steps.
@@ -623,8 +745,105 @@ test "scroll, type and find" {
     try testing.expectEqualStrings("thank you", parse("type thank you").?.type_text);
     try testing.expectEqualStrings("I'm in the office", parse("type I'm in the office").?.type_text);
     try testing.expectEqualStrings("a and then click", parse("type \"a and then click\"").?.type_text);
-    try testing.expectEqualStrings("hello world", parse("write hello world").?.type_text);
-    try testing.expectEqualStrings("Budget 2024", parse("find Budget 2024").?.find);
+    try testing.expectEqualStrings("hello world", parse("write \"hello world\"").?.type_text);
+    try testing.expectEqualStrings("hello", parse("type hello").?.type_text);
+    try testing.expectEqualStrings("hello", parse("type in hello").?.type_text);
+    try testing.expectEqualStrings("a", parse("type a").?.type_text);
+    try testing.expectEqualStrings("my name is Sam", parse("type \"my name is Sam\"").?.type_text);
+    try testing.expectEqualStrings("Budget 2024", parse("find \"Budget 2024\"").?.find);
+    try testing.expectEqualStrings("Budget 2024", parse("find Budget 2024 on this page").?.find);
+    try testing.expectEqualStrings("flights to Paris", parse("find flights to Paris on the page").?.find);
+    try testing.expectEqualStrings("budget", parse("find in page budget").?.find);
+    try testing.expectEqualStrings("budget", parse("search this page for budget").?.find);
+    try testing.expectEqualStrings("budget", parse("search for budget in the document").?.find);
+    try testing.expectEqualStrings("x y", parse("find \"x y\" on this page").?.find);
+    try testing.expectEqualStrings("f", parse("find on this page").?.key.key);
+}
+
+test "requests to write or find go to the model" {
+    const model = [_][]const u8{
+        // Writing: a model composes the text.
+        "write an email to Bob about the invoice",
+        "write email to Bob about the invoice",
+        "write to Bob about the invoice",
+        "write Bob a thank you note",
+        "write hello world",
+        "write hello into the search box",
+        "type a reply to Sam saying I'm late",
+        "type me a poem",
+        "type up the meeting notes",
+        "type out something nice",
+        "type my email address in the email field",
+        "type hello into the field below the title",
+        "enter my email in the email field",
+        "enter a short bio in the about field",
+        "fill the form with my details",
+        "set the title to something catchy",
+        "set a reminder to call Bob",
+        "set up my account to use 2FA",
+        "type the password",
+        "type in the password",
+        "type the answer to question 3",
+        "type today's date",
+        "type what I said",
+        "type it",
+        "type it again",
+        "type that please",
+        "type something",
+        "enter the password in the password field",
+        "put the date in the field",
+        "set the name to the address",
+        "fill in the name with that",
+        // Searching: a web search or a question, not find in page.
+        "find Budget 2024",
+        "find cheap flights",
+        "find restaurants nearby",
+        "find the cheapest flight on this page",
+        "search for cats",
+        "search for \"cats\"",
+        "search the web for cats",
+        "search",
+        // Checking and opening as plain English.
+        "check my email",
+        "check out the new menu",
+        "check on the build",
+        "check if the build passed",
+        "check for updates",
+        "start recording",
+        "start over",
+        "switch to dark mode",
+        "switch to the next tab",
+        "open the latest invoice",
+        "open something fun",
+        "launch the next one",
+    };
+    for (model) |m| {
+        if (parse(m)) |c| {
+            std.debug.print("unexpected command for \"{s}\": {any}\n", .{ m, c });
+            return error.TestExpectedNull;
+        }
+    }
+    // The obvious commands still run without a model.
+    try testing.expectEqualStrings("hello", parse("type hello").?.type_text);
+    try expectKey("press cmd+s", "s", primary);
+    try testing.expectEqual(@as(i32, -5), parse("scroll down").?.scroll.dy);
+    try expectApp("open Safari", "Safari", true);
+    try expectApp("open up Safari", "Safari", true);
+    try expectApp("open Screen Sharing", "Screen Sharing", true);
+    try expectApp("open Snipping Tool", "Snipping Tool", true);
+    try expectApp("open Mailspring", "Mailspring", true);
+    try expectApp("launch Messaging", "Messaging", false);
+    try testing.expectEqualStrings("I'm in the office", parse("type I'm in the office").?.type_text);
+    try testing.expectEqualStrings("the end", parse("type \"the end\"").?.type_text);
+    try expectTarget("enter John in the name field", .set, "name", "John", .textbox);
+    try testing.expectEqualStrings("example.com", parse("go to example.com").?.open_url);
+    try expectTarget("click Export PDF", .click, "Export PDF", "", null);
+    try expectTarget("click my account", .click, "my account", "", null);
+    try expectTarget("write \"hi\" into the search box", .set, "search", "hi", null);
+    try expectTarget("enter \"my email\" in the email field", .set, "email", "my email", .textbox);
+    try expectTarget("type hello in my search box", .set, "search", "hello", null);
+    try expectTarget("click how it works", .click, "how it works", "", null);
+    try expectTarget("set the title to \"A Tale of Two Cities\"", .set, "title", "A Tale of Two Cities", null);
 }
 
 test "tier 1 targets" {
