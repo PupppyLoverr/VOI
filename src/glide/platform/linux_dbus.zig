@@ -587,3 +587,373 @@ test "interface names" {
     i.add("org.a11y.atspi.Accessible");
     try std.testing.expect(i.action and i.editable_text and !i.text and !i.component);
 }
+
+// ---------------------------------------------------------------------------
+// Settle event source: AT-SPI change events on a private connection.
+//
+// The engine asks "has the target app stopped changing?" (`settle`). Instead
+// of polling the tree, it counts AT-SPI signals from the watched app on its
+// own private connection to the accessibility bus, so libatspi's connection
+// and its main loop are never touched. Apps send events only for kinds some
+// client registered with the registry, so the first `watch` registers the
+// kinds below; `idle_ns` after the last use they are deregistered again.
+// Match rules are added on `watch` and removed on `unwatch`, so the bus never
+// queues events for this connection while no one reads them.
+
+const EvFns = struct {
+    dbus_bus_get_private: *const fn (c_int, *Error) callconv(.c) ?*Conn,
+    dbus_connection_open_private: *const fn ([*:0]const u8, *Error) callconv(.c) ?*Conn,
+    dbus_bus_register: *const fn (*Conn, *Error) callconv(.c) u32,
+    dbus_bus_add_match: *const fn (*Conn, [*:0]const u8, ?*Error) callconv(.c) void,
+    dbus_bus_remove_match: *const fn (*Conn, [*:0]const u8, ?*Error) callconv(.c) void,
+    dbus_connection_read_write: *const fn (*Conn, c_int) callconv(.c) u32,
+    dbus_connection_pop_message: *const fn (*Conn) callconv(.c) ?*Msg,
+    dbus_connection_send: *const fn (*Conn, *Msg, ?*u32) callconv(.c) u32,
+    dbus_connection_flush: *const fn (*Conn) callconv(.c) void,
+    dbus_connection_close: *const fn (*Conn) callconv(.c) void,
+    dbus_connection_unref: *const fn (*Conn) callconv(.c) void,
+    dbus_connection_set_exit_on_disconnect: *const fn (*Conn, u32) callconv(.c) void,
+    dbus_message_get_member: *const fn (*Msg) callconv(.c) ?[*:0]const u8,
+    dbus_message_get_sender: *const fn (*Msg) callconv(.c) ?[*:0]const u8,
+    dbus_connection_get_is_connected: *const fn (*Conn) callconv(.c) u32,
+};
+
+/// The event kinds registered with the AT-SPI registry.
+const event_kinds = [_][*:0]const u8{
+    "object:state-changed",
+    "object:children-changed",
+    "object:property-change",
+    "object:text-changed",
+    "window:",
+    "focus:",
+};
+
+const event_matches = [_][*:0]const u8{
+    "type='signal',interface='org.a11y.atspi.Event.Object'",
+    "type='signal',interface='org.a11y.atspi.Event.Window'",
+    "type='signal',interface='org.a11y.atspi.Event.Focus'",
+};
+
+/// Signals that fire continuously while nothing the user sees changes.
+fn noisy(member: []const u8) bool {
+    const list = [_][]const u8{ "BoundsChanged", "VisibleDataChanged", "ActiveDescendantChanged", "ModelChanged" };
+    for (list) |m| if (std.mem.eql(u8, member, m)) return true;
+    return false;
+}
+
+/// Registered kinds are dropped this long after the last `watch`.
+const idle_ns: u64 = 60 * std.time.ns_per_s;
+const signal_type: c_int = 4;
+
+pub const Events = struct {
+    f: *const Fns,
+    ef: EvFns,
+    conn: *Conn,
+    /// The watched app's unique name on the accessibility bus.
+    sender: [128]u8 = undefined,
+    sender_len: usize = 0,
+    matching: bool = false,
+    registered: bool = false,
+    last_use: u64 = 0,
+    count: u64 = 0,
+    /// Every signal read, watched or not (for tests and diagnostics).
+    seen: u64 = 0,
+    /// The connection is gone (the bus restarted or was switched off);
+    /// `events` opens a new one.
+    dead: bool = false,
+    /// The last sender found on this bus, so `watch` asks the bus once per app.
+    verified: [128]u8 = undefined,
+    verified_len: usize = 0,
+
+    /// Starts counting the signals of `sender` (a unique bus name). Leaves
+    /// `sender_len` 0 when the name is not on this bus: libatspi can reach
+    /// another bus than this connection did, and then no signal would come.
+    pub fn watch(e: *Events, sender: []const u8, now: u64) void {
+        e.last_use = now;
+        e.drain();
+        if (sender.len > e.verified.len) {
+            e.sender_len = 0;
+            return;
+        }
+        if (!std.mem.eql(u8, sender, e.verified[0..e.verified_len])) {
+            if (!e.hasOwner(sender)) {
+                e.sender_len = 0;
+                return;
+            }
+            @memcpy(e.verified[0..sender.len], sender);
+            e.verified_len = sender.len;
+        }
+        const n = @min(sender.len, e.sender.len);
+        @memcpy(e.sender[0..n], sender[0..n]);
+        e.sender_len = n;
+        if (!e.registered) {
+            e.register(true);
+            e.registered = true;
+        }
+        if (!e.matching) {
+            var err: Error = .{};
+            for (event_matches) |m| {
+                e.f.dbus_error_init(&err);
+                // With an error argument the call waits for the bus, so the
+                // rule is in place before the caller acts.
+                e.ef.dbus_bus_add_match(e.conn, m, &err);
+                e.f.dbus_error_free(&err);
+            }
+            e.matching = true;
+        }
+        e.drain();
+    }
+
+    /// Reads every queued signal without blocking; returns the count.
+    pub fn changes(e: *Events) u64 {
+        e.drain();
+        return e.count;
+    }
+
+    pub fn unwatch(e: *Events) void {
+        e.drain();
+        e.sender_len = 0;
+        if (e.matching) {
+            for (event_matches) |m| e.ef.dbus_bus_remove_match(e.conn, m, null);
+            e.ef.dbus_connection_flush(e.conn);
+            e.matching = false;
+        }
+        e.drain();
+    }
+
+    /// Drops the registered kinds once nothing was watched for `idle_ns`
+    /// since the last `watch` began. Called from cheap hooks the engine
+    /// calls often (`unwatch`, `userInputs`).
+    pub fn tick(e: *Events, now: u64) void {
+        if (e.registered and e.sender_len == 0 and now -| e.last_use > idle_ns) {
+            e.register(false);
+            e.registered = false;
+        }
+    }
+
+    fn register(e: *Events, on: bool) void {
+        const method: [*:0]const u8 = if (on) "RegisterEvent" else "DeregisterEvent";
+        for (event_kinds) |kind| {
+            const msg = e.f.dbus_message_new_method_call("org.a11y.atspi.Registry", "/org/a11y/atspi/registry", "org.a11y.atspi.Registry", method) orelse continue;
+            defer e.f.dbus_message_unref(msg);
+            var it: Iter = .{};
+            e.f.dbus_message_iter_init_append(msg, &it);
+            var k = kind;
+            _ = e.f.dbus_message_iter_append_basic(&it, 's', @ptrCast(&k));
+            _ = e.ef.dbus_connection_send(e.conn, msg, null);
+        }
+        e.ef.dbus_connection_flush(e.conn);
+    }
+
+    /// Reads and counts everything queued, a bounded number of rounds.
+    /// Marks the connection dead once libdbus says it is closed.
+    fn drain(e: *Events) void {
+        if (e.dead) return;
+        defer if (e.ef.dbus_connection_get_is_connected(e.conn) == 0) {
+            e.dead = true;
+        };
+        var rounds: usize = 0;
+        while (rounds < 64) : (rounds += 1) {
+            if (e.ef.dbus_connection_read_write(e.conn, 0) == 0) {
+                e.dead = true;
+                return;
+            }
+            var any = false;
+            while (e.ef.dbus_connection_pop_message(e.conn)) |m| {
+                any = true;
+                e.note(m);
+                e.f.dbus_message_unref(m);
+            }
+            if (!any) return;
+        }
+    }
+
+    /// org.freedesktop.DBus.NameHasOwner on this connection's bus. True
+    /// when the bus cannot say (the old behaviour: count what comes).
+    fn hasOwner(e: *Events, name: []const u8) bool {
+        var buf: [129]u8 = undefined;
+        if (name.len >= buf.len) return true;
+        @memcpy(buf[0..name.len], name);
+        buf[name.len] = 0;
+        const msg = e.f.dbus_message_new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner") orelse return true;
+        defer e.f.dbus_message_unref(msg);
+        var it: Iter = .{};
+        e.f.dbus_message_iter_init_append(msg, &it);
+        var p: [*:0]const u8 = @ptrCast(&buf);
+        _ = e.f.dbus_message_iter_append_basic(&it, 's', @ptrCast(&p));
+        var err: Error = .{};
+        e.f.dbus_error_init(&err);
+        // Signals that arrive meanwhile stay queued for `drain`.
+        const reply = e.f.dbus_connection_send_with_reply_and_block(e.conn, msg, 300, &err) orelse {
+            e.f.dbus_error_free(&err);
+            return true;
+        };
+        defer e.f.dbus_message_unref(reply);
+        var ri: Iter = .{};
+        if (e.f.dbus_message_iter_init(reply, &ri) == 0 or e.f.dbus_message_iter_get_arg_type(&ri) != 'b') return true;
+        var v: u32 = 1;
+        e.f.dbus_message_iter_get_basic(&ri, @ptrCast(&v));
+        return v != 0;
+    }
+
+    fn note(e: *Events, m: *Msg) void {
+        if (e.f.dbus_message_get_type(m) != signal_type) return;
+        e.seen +%= 1;
+        if (e.sender_len == 0) return;
+        const from = std.mem.span(e.ef.dbus_message_get_sender(m) orelse return);
+        if (!std.mem.eql(u8, from, e.sender[0..e.sender_len])) return;
+        const member = std.mem.span(e.ef.dbus_message_get_member(m) orelse return);
+        if (noisy(member)) return;
+        e.count +%= 1;
+    }
+};
+
+var ev_state: enum { untried, ok, missing } = .untried;
+var ev: Events = undefined;
+
+/// The private connection if it is open, without opening it.
+pub fn eventsIfOpen() ?*Events {
+    return if (ev_state == .ok) &ev else null;
+}
+
+/// The private connection, opened on first use. Null when libdbus or the
+/// accessibility bus is missing; that is permanent for the process.
+pub fn events() ?*Events {
+    if (ev_state == .ok and ev.dead) {
+        // The bus went away (at-spi-bus-launcher restarted, or the
+        // accessibility bus was toggled): try a new connection once.
+        ev.ef.dbus_connection_close(ev.conn);
+        ev.ef.dbus_connection_unref(ev.conn);
+        ev_state = .untried;
+    }
+    switch (ev_state) {
+        .ok => return &ev,
+        .missing => return null,
+        .untried => {},
+    }
+    ev_state = .missing;
+    const f = load() orelse return null;
+    var libs: [1]std.DynLib = .{dl.open(&.{ "libdbus-1.so.3", "libdbus-1.so" }) orelse return null};
+    const ef = dl.bind(EvFns, &libs) orelse return null;
+    var addr_buf: [512]u8 = undefined;
+    const addr = busAddress(f, &ef, &addr_buf) orelse return null;
+    var err: Error = .{};
+    f.dbus_error_init(&err);
+    const conn = ef.dbus_connection_open_private(addr, &err) orelse {
+        f.dbus_error_free(&err);
+        return null;
+    };
+    ef.dbus_connection_set_exit_on_disconnect(conn, 0);
+    if (ef.dbus_bus_register(conn, &err) == 0) {
+        f.dbus_error_free(&err);
+        ef.dbus_connection_close(conn);
+        ef.dbus_connection_unref(conn);
+        return null;
+    }
+    ev = .{ .f = f, .ef = ef, .conn = conn };
+    ev_state = .ok;
+    return &ev;
+}
+
+/// The accessibility bus libatspi uses: AT_SPI_BUS_ADDRESS, else on X11 the
+/// root window's AT_SPI_BUS property, else org.a11y.Bus.GetAddress on the
+/// session bus (which can be another session's when DBUS_SESSION_BUS_ADDRESS
+/// differs from the desktop's, as under dbus-run-session or ssh -X).
+fn busAddress(f: *const Fns, ef: *const EvFns, buf: []u8) ?[*:0]const u8 {
+    if (std.c.getenv("AT_SPI_BUS_ADDRESS")) |a| {
+        const s = std.mem.span(a);
+        if (s.len > 0 and s.len < buf.len) {
+            @memcpy(buf[0..s.len], s);
+            buf[s.len] = 0;
+            return @ptrCast(buf.ptr);
+        }
+    }
+    if (x11BusAddress(buf)) |a| return a;
+    var err: Error = .{};
+    f.dbus_error_init(&err);
+    // DBUS_BUS_SESSION is 0.
+    const session = ef.dbus_bus_get_private(0, &err) orelse {
+        f.dbus_error_free(&err);
+        return null;
+    };
+    ef.dbus_connection_set_exit_on_disconnect(session, 0);
+    defer {
+        ef.dbus_connection_close(session);
+        ef.dbus_connection_unref(session);
+    }
+    const msg = f.dbus_message_new_method_call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress") orelse return null;
+    defer f.dbus_message_unref(msg);
+    const reply = f.dbus_connection_send_with_reply_and_block(session, msg, 1000, &err) orelse {
+        f.dbus_error_free(&err);
+        return null;
+    };
+    defer f.dbus_message_unref(reply);
+    var it: Iter = .{};
+    if (f.dbus_message_iter_init(reply, &it) == 0 or f.dbus_message_iter_get_arg_type(&it) != 's') return null;
+    var p: [*:0]const u8 = undefined;
+    f.dbus_message_iter_get_basic(&it, @ptrCast(&p));
+    const s = std.mem.span(p);
+    if (s.len == 0 or s.len >= buf.len) return null;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf.ptr);
+}
+
+/// libX11, for the AT_SPI_BUS property that at-spi-bus-launcher sets on the
+/// X root window (libatspi reads it before asking the session bus).
+const XFns = struct {
+    XOpenDisplay: *const fn (?[*:0]const u8) callconv(.c) ?*anyopaque,
+    XCloseDisplay: *const fn (*anyopaque) callconv(.c) c_int,
+    XInternAtom: *const fn (*anyopaque, [*:0]const u8, c_int) callconv(.c) c_ulong,
+    XDefaultRootWindow: *const fn (*anyopaque) callconv(.c) c_ulong,
+    XGetWindowProperty: *const fn (*anyopaque, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong, *c_ulong, *c_int, *c_ulong, *c_ulong, *?[*]u8) callconv(.c) c_int,
+    XFree: *const fn (?*anyopaque) callconv(.c) c_int,
+};
+
+/// The root window's AT_SPI_BUS (a STRING), on an X11 session only.
+fn x11BusAddress(buf: []u8) ?[*:0]const u8 {
+    if (std.c.getenv("DISPLAY") == null) return null;
+    if (std.c.getenv("WAYLAND_DISPLAY")) |w| if (std.mem.span(w).len > 0) return null;
+    var libs: [1]std.DynLib = .{dl.open(&.{ "libX11.so.6", "libX11.so" }) orelse return null};
+    const x = dl.bind(XFns, &libs) orelse return null;
+    const dpy = x.XOpenDisplay(null) orelse return null;
+    defer _ = x.XCloseDisplay(dpy);
+    const atom = x.XInternAtom(dpy, "AT_SPI_BUS", 1);
+    if (atom == 0) return null;
+    var kind: c_ulong = 0;
+    var format: c_int = 0;
+    var n: c_ulong = 0;
+    var after: c_ulong = 0;
+    var data: ?[*]u8 = null;
+    // XA_STRING is 31; the length is in 32-bit units.
+    if (x.XGetWindowProperty(dpy, x.XDefaultRootWindow(dpy), atom, 0, @intCast(buf.len / 4), 0, 31, &kind, &format, &n, &after, &data) != 0) return null;
+    const d = data orelse return null;
+    defer _ = x.XFree(d);
+    return busString(if (kind == 31 and format == 8) d[0..n] else "", buf);
+}
+
+/// `s` as a bus address in `buf`, NUL-terminated; null when empty, too long
+/// or not an address.
+fn busString(s: []const u8, buf: []u8) ?[*:0]const u8 {
+    const t = std.mem.trimEnd(u8, s, "\x00 \n");
+    if (t.len == 0 or t.len >= buf.len or std.mem.indexOfScalar(u8, t, ':') == null) return null;
+    @memcpy(buf[0..t.len], t);
+    buf[t.len] = 0;
+    return @ptrCast(buf.ptr);
+}
+
+test "AT_SPI_BUS property to a bus address" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("unix:path=/run/user/1000/at-spi/bus_0", std.mem.span(busString("unix:path=/run/user/1000/at-spi/bus_0\x00", &buf).?));
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), busString("", &buf));
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), busString("garbage", &buf));
+    var small: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), busString("unix:path=/tmp/x", &small));
+}
+
+test "settle noise filter" {
+    try std.testing.expect(noisy("BoundsChanged"));
+    try std.testing.expect(noisy("VisibleDataChanged"));
+    try std.testing.expect(!noisy("StateChanged"));
+    try std.testing.expect(!noisy("ChildrenChanged"));
+}

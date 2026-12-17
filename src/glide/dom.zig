@@ -157,6 +157,13 @@ pub const Node = struct {
     /// titles of windows and documents) and rank among same-labelled siblings.
     /// Set by `finish`; backends leave it 0.
     key: u64 = 0,
+    /// Where the node came from: the OS accessibility tree, a web page's DOM
+    /// (CDP) or OCR of the window's pixels. OCR nodes render with an ` ocr`
+    /// marker and are acted on through a synthetic click at their center.
+    /// Part of the digest, not of the id key.
+    source: Source = .os,
+
+    pub const Source = enum(u2) { os, web, ocr };
 
     /// The text shown in quotes: the name, or the description when unnamed.
     pub fn label(n: *const Node) []const u8 {
@@ -176,6 +183,9 @@ pub const Snapshot = struct {
     window: []const u8 = "",
     pid: i64 = 0,
     screen: Rect = .{},
+    /// Device pixels per logical pixel of the app's toolkit (GDK_SCALE on
+    /// X11). Bounds are already in device pixels; 1 on most screens.
+    scale: u8 = 1,
     backend: []const u8 = "",
     /// True when the focused app is on the sensitive list and its content was
     /// masked before anything left the engine (see `safety.zig`).
@@ -224,6 +234,13 @@ pub const Snapshot = struct {
     /// node's line). Equal digests mean the model would see the same text
     /// and the same ids, so the engine's revision need not move.
     pub fn digest(s: *const Snapshot) u64 {
+        return s.digestWith(false);
+    }
+
+    /// `digest`, leaving out OCR nodes when `skip_ocr` is set, so a read
+    /// without OCR compares equal to the same window read with it (the
+    /// settle wait polls without OCR).
+    pub fn digestWith(s: *const Snapshot, skip_ocr: bool) u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(s.app);
         h.update(&.{0});
@@ -231,7 +248,8 @@ pub const Snapshot = struct {
         h.update(std.mem.asBytes(&[_]i64{ s.pid, s.screen.w, s.screen.h, @intFromBool(s.masked), @intFromBool(s.complete) }));
         for (s.nodes.items) |*n| {
             if (!n.kept()) continue;
-            h.update(std.mem.asBytes(&[_]i64{ n.id, n.depth, @backingInt(n.role), n.bounds.centerX(), n.bounds.centerY(), @intFromBool(n.bounds.isEmpty()), @as(u8, @bitCast(n.actions)), @as(u8, @bitCast(n.states)) }));
+            if (skip_ocr and n.source == .ocr) continue;
+            h.update(std.mem.asBytes(&[_]i64{ n.id, n.depth, @backingInt(n.role), n.bounds.centerX(), n.bounds.centerY(), @intFromBool(n.bounds.isEmpty()), @as(u8, @bitCast(n.actions)), @as(u8, @bitCast(n.states)), @backingInt(n.source) }));
             for ([_][]const u8{ n.raw_role, n.label(), if (showValue(n)) n.value else "" }) |t| {
                 h.update(t);
                 h.update(&.{0});
@@ -440,6 +458,7 @@ pub fn writeLine(w: *Writer, n: *const Node) Writer.Error!void {
         try w.writeByte(' ');
         try w.writeAll(name);
     };
+    if (n.source == .ocr) try w.writeAll(" ocr");
 }
 
 fn showValue(n: *const Node) bool {
@@ -560,7 +579,8 @@ fn sameLine(a: *const Node, b: *const Node) bool {
         a.bounds.isEmpty() == b.bounds.isEmpty() and
         (a.bounds.isEmpty() or (a.bounds.centerX() == b.bounds.centerX() and a.bounds.centerY() == b.bounds.centerY())) and
         @as(u8, @bitCast(a.actions)) == @as(u8, @bitCast(b.actions)) and
-        (@as(u8, @bitCast(a.states)) & shown) == (@as(u8, @bitCast(b.states)) & shown);
+        (@as(u8, @bitCast(a.states)) & shown) == (@as(u8, @bitCast(b.states)) & shown) and
+        a.source == b.source;
 }
 
 const testing = std.testing;
@@ -767,4 +787,45 @@ test "digest follows the text" {
     try testing.expect(digests[0] != digests[1]);
     try testing.expectEqual(digests[0], digests[2]);
     try testing.expect(digests[0] != digests[3]);
+}
+
+test "ocr nodes carry a marker, count in the digest and keep their id" {
+    var snaps: [2]Snapshot = undefined;
+    var digests: [2]u64 = undefined;
+    for (&snaps, &digests, 0..) |*s, *d, i| {
+        s.* = Snapshot.init(testing.allocator);
+        s.app = "Paint";
+        var b: Builder = .{ .snap = s, .max_nodes = 10 };
+        _ = try b.add(.{ .role = .text, .name = "Export", .bounds = .{ .x = 10, .y = 10, .w = 40, .h = 20 }, .actions = .{ .press = true }, .source = if (i == 0) .os else .ocr });
+        try s.finish(testing.allocator, if (i == 1) &snaps[0] else null);
+        d.* = s.digest();
+    }
+    defer for (&snaps) |*s| s.deinit();
+    try testing.expect(digests[0] != digests[1]);
+    // The source is not part of the id key.
+    try testing.expectEqual(snaps[0].nodes.items[0].id, snaps[1].nodes.items[0].id);
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeLine(&out.writer, &snaps[1].nodes.items[0]);
+    try testing.expectEqualStrings("[e1] text \"Export\" @30,20 [press] ocr", out.written());
+    out.clearRetainingCapacity();
+    try writeLine(&out.writer, &snaps[0].nodes.items[0]);
+    try testing.expectEqualStrings("[e1] text \"Export\" @30,20 [press]", out.written());
+}
+
+test "a digest without OCR nodes matches the same window read without OCR" {
+    var snaps: [2]Snapshot = undefined;
+    for (&snaps, 0..) |*s, i| {
+        s.* = Snapshot.init(testing.allocator);
+        s.app = "Paint";
+        var b: Builder = .{ .snap = s, .max_nodes = 10 };
+        _ = try b.add(.{ .role = .window, .name = "Canvas", .bounds = .{ .w = 800, .h = 600 } });
+        _ = try b.add(.{ .role = .button, .name = "Close", .parent = 0, .depth = 1, .bounds = .{ .x = 1, .y = 1, .w = 9, .h = 9 }, .actions = .{ .press = true } });
+        if (i == 0) _ = try b.add(.{ .role = .text, .name = "Export", .parent = 0, .depth = 1, .bounds = .{ .x = 10, .y = 10, .w = 40, .h = 20 }, .actions = .{ .press = true }, .source = .ocr });
+        try s.finish(testing.allocator, if (i == 1) &snaps[0] else null);
+    }
+    defer for (&snaps) |*s| s.deinit();
+    try testing.expect(snaps[0].digest() != snaps[1].digest());
+    try testing.expectEqual(snaps[0].digestWith(true), snaps[1].digestWith(true));
+    try testing.expectEqual(snaps[1].digest(), snaps[1].digestWith(true));
 }

@@ -15,6 +15,8 @@
 //!   PDF") against the live Desktop DOM.
 //! - `safety.zig`: sensitive-window masking and the destructive-action gate.
 //! - `plan.zig`: validates a model's action batch before anything runs.
+//! - `ocr.zig`: turns words from an OS OCR engine into text nodes for apps
+//!   that expose no accessibility tree.
 //! - `backend.zig`: picks the platform backend at comptime (`platform/`).
 //! - `api.zig`: the JSON request dispatcher behind the C ABI.
 
@@ -23,6 +25,7 @@ pub const phrase = @import("phrase.zig");
 pub const resolve = @import("resolve.zig");
 pub const safety = @import("safety.zig");
 pub const plan = @import("plan.zig");
+pub const ocr = @import("ocr.zig");
 pub const backend = @import("backend.zig");
 pub const api = @import("api.zig");
 
@@ -34,7 +37,11 @@ test {
     _ = resolve;
     _ = safety;
     _ = plan;
+    _ = ocr;
     _ = backend;
     _ = api;
     _ = @import("abi.zig");
+    _ = @import("mcp.zig");
+    _ = @import("bench.zig");
+    _ = @import("web/web.zig");
 }

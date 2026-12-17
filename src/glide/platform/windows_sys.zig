@@ -258,6 +258,7 @@ pub const SM_CXVIRTUALSCREEN = 78;
 pub const SM_CYVIRTUALSCREEN = 79;
 pub const GW_OWNER: u32 = 4;
 pub const GWL_EXSTYLE: i32 = -20;
+pub const GWL_STYLE: i32 = -16;
 pub const WS_EX_TOOLWINDOW: u32 = 0x80;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
@@ -348,34 +349,54 @@ pub const Api = struct {
 
 /// The functions, valid once `load` has returned true.
 pub var api: Api = undefined;
-var load_state: enum { unloaded, ready, failed } = .unloaded;
+var load_state = std.atomic.Value(u8).init(unloaded);
 
 /// Opens the DLLs and fills `api` on the first call; later calls return the
-/// first result. The DLLs stay loaded for the life of the process.
+/// first result. The DLLs stay loaded for the life of the process. Safe to
+/// call from any thread (the overlay hook may run outside the engine lock).
 pub fn load() bool {
-    switch (load_state) {
-        .ready => return true,
-        .failed => return false,
-        .unloaded => {},
+    return once(&load_state, Api, &api, &.{ "user32.dll", "ole32.dll", "oleaut32.dll", "dwmapi.dll" });
+}
+
+const unloaded: u8 = 0;
+const ready: u8 = 1;
+const failed: u8 = 2;
+var load_lock: SRWLOCK = .{};
+
+/// Fills `out` from `dlls` the first time, under a lock; every later call
+/// returns the first result without locking.
+fn once(state: *std.atomic.Value(u8), comptime T: type, out: *T, comptime dlls: []const []const u8) bool {
+    switch (state.load(.acquire)) {
+        ready => return true,
+        failed => return false,
+        else => {},
     }
-    load_state = .failed;
-    var mods: [4]?HANDLE = undefined;
-    for (&mods, [_][:0]const u16{
-        std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"),
-        std.unicode.utf8ToUtf16LeStringLiteral("ole32.dll"),
-        std.unicode.utf8ToUtf16LeStringLiteral("oleaut32.dll"),
-        std.unicode.utf8ToUtf16LeStringLiteral("dwmapi.dll"),
-    }) |*m, dll| m.* = LoadLibraryExW(dll, null, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const info = @typeInfo(Api).@"struct";
+    AcquireSRWLockExclusive(&load_lock);
+    defer ReleaseSRWLockExclusive(&load_lock);
+    switch (state.load(.monotonic)) {
+        ready => return true,
+        failed => return false,
+        else => {},
+    }
+    const ok = fill(T, out, dlls);
+    state.store(if (ok) ready else failed, .release);
+    return ok;
+}
+
+/// Finds every function of `T` by name in the System32 DLLs `dlls`. False
+/// when a non-optional one is missing.
+fn fill(comptime T: type, out: *T, comptime dlls: []const []const u8) bool {
+    var mods: [dlls.len]?HANDLE = undefined;
+    inline for (&mods, dlls) |*m, dll| m.* = LoadLibraryExW(std.unicode.utf8ToUtf16LeStringLiteral(dll), null, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |field, F| {
         var found: ?*const anyopaque = null;
         for (mods) |m| if (m) |h| {
             found = GetProcAddress(h, field);
             if (found != null) break;
         };
-        @field(api, field) = if (@typeInfo(F) == .optional) @ptrCast(@alignCast(found)) else @ptrCast(@alignCast(found orelse return false));
+        @field(out.*, field) = if (@typeInfo(F) == .optional) @ptrCast(@alignCast(found)) else @ptrCast(@alignCast(found orelse return false));
     }
-    load_state = .ready;
     return true;
 }
 
@@ -390,6 +411,233 @@ pub fn shellExecute() ?ShellExecuteExFn {
         shell_execute = @ptrCast(@alignCast(GetProcAddress(h, "ShellExecuteExW")));
     }
     return shell_execute;
+}
+
+// Window messages, ghost input, input idle time and WinEvents (user32),
+// the overlay's layered windows (user32, gdi32) and WinRT (combase). Each
+// group is its own table, loaded on first use by `Lib`, so a group the
+// engine never uses costs no lookups.
+
+pub const HDC = *opaque {};
+pub const HGDIOBJ = *opaque {};
+pub const HSTRING = *opaque {};
+/// `HWND_TOPMOST` for SetWindowPos.
+pub const HWND_TOPMOST: HWND = @ptrFromInt(std.math.maxInt(usize));
+
+pub const POINT = extern struct { x: i32 = 0, y: i32 = 0 };
+pub const SIZE = extern struct { cx: i32 = 0, cy: i32 = 0 };
+pub const LASTINPUTINFO = extern struct { cbSize: u32 = @sizeOf(LASTINPUTINFO), dwTime: u32 = 0 };
+pub const MSG = extern struct {
+    hwnd: ?HWND = null,
+    message: u32 = 0,
+    wParam: usize = 0,
+    lParam: isize = 0,
+    time: u32 = 0,
+    pt: POINT = .{},
+    lPrivate: u32 = 0,
+};
+pub const GUITHREADINFO = extern struct {
+    cbSize: u32 = @sizeOf(GUITHREADINFO),
+    flags: u32 = 0,
+    hwndActive: ?HWND = null,
+    hwndFocus: ?HWND = null,
+    hwndCapture: ?HWND = null,
+    hwndMenuOwner: ?HWND = null,
+    hwndMoveSize: ?HWND = null,
+    hwndCaret: ?HWND = null,
+    rcCaret: RECT = .{},
+};
+pub const WNDPROC = *const fn (HWND, u32, usize, isize) callconv(.winapi) isize;
+pub const WNDCLASSEXW = extern struct {
+    cbSize: u32 = @sizeOf(WNDCLASSEXW),
+    style: u32 = 0,
+    lpfnWndProc: WNDPROC,
+    cbClsExtra: i32 = 0,
+    cbWndExtra: i32 = 0,
+    hInstance: ?HANDLE = null,
+    hIcon: ?HANDLE = null,
+    hCursor: ?HANDLE = null,
+    hbrBackground: ?HANDLE = null,
+    lpszMenuName: ?[*:0]const u16 = null,
+    lpszClassName: [*:0]const u16,
+    hIconSm: ?HANDLE = null,
+};
+pub const BITMAPINFOHEADER = extern struct {
+    biSize: u32 = @sizeOf(BITMAPINFOHEADER),
+    biWidth: i32 = 0,
+    /// Negative for a top-down bitmap.
+    biHeight: i32 = 0,
+    biPlanes: u16 = 1,
+    biBitCount: u16 = 32,
+    biCompression: u32 = 0, // BI_RGB
+    biSizeImage: u32 = 0,
+    biXPelsPerMeter: i32 = 0,
+    biYPelsPerMeter: i32 = 0,
+    biClrUsed: u32 = 0,
+    biClrImportant: u32 = 0,
+};
+pub const BITMAPINFO = extern struct { bmiHeader: BITMAPINFOHEADER = .{}, bmiColors: [1]u32 = .{0} };
+pub const BLENDFUNCTION = extern struct { BlendOp: u8 = 0, BlendFlags: u8 = 0, SourceConstantAlpha: u8 = 255, AlphaFormat: u8 = 1 };
+pub const WINEVENTPROC = *const fn (?HANDLE, u32, ?HWND, i32, i32, u32, u32) callconv(.winapi) void;
+pub const THREADPROC = *const fn (?*anyopaque) callconv(.winapi) u32;
+
+pub const GA_PARENT: u32 = 1;
+pub const GA_ROOT: u32 = 2;
+pub const GCL_STYLE: i32 = -26;
+pub const CS_DBLCLKS: u32 = 0x0008;
+pub const PM_NOREMOVE: u32 = 0;
+pub const PM_REMOVE: u32 = 1;
+pub const WM_APP: u32 = 0x8000;
+pub const WM_NCHITTEST: u32 = 0x0084;
+pub const HTTRANSPARENT: isize = -1;
+pub const WINEVENT_OUTOFCONTEXT: u32 = 0;
+pub const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+pub const WAIT_TIMEOUT: u32 = 258;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+pub const SW_HIDE: i32 = 0;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+pub const ULW_ALPHA: u32 = 0x0002;
+pub const AC_SRC_ALPHA: u8 = 1;
+pub const DIB_RGB_COLORS: u32 = 0;
+pub const SRCCOPY: u32 = 0x00CC_0020;
+pub const CAPTUREBLT: u32 = 0x4000_0000;
+/// SetWindowDisplayAffinity: keep the window out of screen captures.
+/// Windows 10 2004 (build 19041) and later only: older builds take this
+/// value as WDA_MONITOR and show the window as a black box in every
+/// capture, so check `osBuild` first.
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+
+pub extern "kernel32" fn GetTickCount() callconv(.winapi) u32;
+pub extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn CreateThread(attrs: ?*anyopaque, stack: usize, start: THREADPROC, param: ?*anyopaque, flags: u32, id: ?*u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual: BOOL, initial: BOOL, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn SetEvent(h: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+pub const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
+pub extern "kernel32" fn AcquireSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
+pub extern "kernel32" fn ReleaseSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
+pub const QS_ALLINPUT: u32 = 0x04FF;
+pub const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+
+/// Posting input to one control, the input idle time and the pointer.
+pub const Ghost = struct {
+    PostMessageW: *const fn (HWND, u32, usize, isize) callconv(.winapi) BOOL,
+    RealChildWindowFromPoint: *const fn (HWND, POINT) callconv(.winapi) ?HWND,
+    ScreenToClient: *const fn (HWND, *POINT) callconv(.winapi) BOOL,
+    GetGUIThreadInfo: *const fn (u32, *GUITHREADINFO) callconv(.winapi) BOOL,
+    GetAncestor: *const fn (HWND, u32) callconv(.winapi) ?HWND,
+    GetClassLongW: *const fn (HWND, i32) callconv(.winapi) u32,
+    GetWindowRect: *const fn (HWND, *RECT) callconv(.winapi) BOOL,
+    IsWindow: *const fn (HWND) callconv(.winapi) BOOL,
+    IsWindowEnabled: *const fn (HWND) callconv(.winapi) BOOL,
+    GetCursorPos: *const fn (*POINT) callconv(.winapi) BOOL,
+    GetLastInputInfo: *const fn (*LASTINPUTINFO) callconv(.winapi) BOOL,
+    /// Windows 10 1607+: the DPI a window draws at (96 when it is not DPI
+    /// aware, the system DPI when it is system aware).
+    GetDpiForWindow: ?*const fn (HWND) callconv(.winapi) u32,
+    /// Windows 8.1+: a screen point in a window's own (logical) pixels.
+    PhysicalToLogicalPointForPerMonitorDPI: ?*const fn (?HWND, *POINT) callconv(.winapi) BOOL,
+    /// shcore, Windows 8.1+: a monitor's effective DPI (type 0).
+    GetDpiForMonitor: ?*const fn (HANDLE, i32, *u32, *u32) callconv(.winapi) HRESULT,
+};
+
+/// A helper thread's message loop and WinEvent hooks.
+pub const Msgs = struct {
+    SetWinEventHook: *const fn (u32, u32, ?HANDLE, WINEVENTPROC, u32, u32, u32) callconv(.winapi) ?HANDLE,
+    UnhookWinEvent: *const fn (HANDLE) callconv(.winapi) BOOL,
+    GetMessageW: *const fn (*MSG, ?HWND, u32, u32) callconv(.winapi) BOOL,
+    PeekMessageW: *const fn (*MSG, ?HWND, u32, u32, u32) callconv(.winapi) BOOL,
+    DispatchMessageW: *const fn (*const MSG) callconv(.winapi) isize,
+    PostThreadMessageW: *const fn (u32, u32, usize, isize) callconv(.winapi) BOOL,
+    MsgWaitForMultipleObjectsEx: *const fn (u32, ?[*]const HANDLE, u32, u32, u32) callconv(.winapi) u32,
+};
+
+/// The overlay's layered windows and the screen grab for OCR.
+pub const Gdi = struct {
+    RegisterClassExW: *const fn (*const WNDCLASSEXW) callconv(.winapi) u16,
+    CreateWindowExW: *const fn (u32, [*:0]const u16, ?[*:0]const u16, u32, i32, i32, i32, i32, ?HWND, ?HANDLE, ?HANDLE, ?*anyopaque) callconv(.winapi) ?HWND,
+    DefWindowProcW: WNDPROC,
+    DestroyWindow: *const fn (HWND) callconv(.winapi) BOOL,
+    ShowWindow: *const fn (HWND, i32) callconv(.winapi) BOOL,
+    SetWindowPos: *const fn (HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) BOOL,
+    UpdateLayeredWindow: *const fn (HWND, ?HDC, ?*const POINT, ?*const SIZE, ?HDC, ?*const POINT, u32, ?*const BLENDFUNCTION, u32) callconv(.winapi) BOOL,
+    GetDC: *const fn (?HWND) callconv(.winapi) ?HDC,
+    ReleaseDC: *const fn (?HWND, HDC) callconv(.winapi) i32,
+    CreateCompatibleDC: *const fn (?HDC) callconv(.winapi) ?HDC,
+    CreateDIBSection: *const fn (?HDC, *const BITMAPINFO, u32, *?*anyopaque, ?HANDLE, u32) callconv(.winapi) ?HGDIOBJ,
+    SelectObject: *const fn (HDC, HGDIOBJ) callconv(.winapi) ?HGDIOBJ,
+    DeleteObject: *const fn (HGDIOBJ) callconv(.winapi) BOOL,
+    DeleteDC: *const fn (HDC) callconv(.winapi) BOOL,
+    BitBlt: *const fn (HDC, i32, i32, i32, i32, ?HDC, i32, i32, u32) callconv(.winapi) BOOL,
+    /// Finishes GDI's batched drawing before a DIB's bits are read.
+    GdiFlush: ?*const fn () callconv(.winapi) BOOL,
+    MonitorFromPoint: *const fn (POINT, u32) callconv(.winapi) ?HANDLE,
+    /// Windows 7+; the overlay shows in captures without it.
+    SetWindowDisplayAffinity: ?*const fn (HWND, u32) callconv(.winapi) BOOL,
+    /// shcore, Windows 8.1+: a monitor's effective DPI (type 0).
+    GetDpiForMonitor: ?*const fn (HANDLE, i32, *u32, *u32) callconv(.winapi) HRESULT,
+};
+
+/// WinRT activation and strings (Windows 8+).
+pub const WinRt = struct {
+    RoGetActivationFactory: *const fn (HSTRING, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    WindowsCreateString: *const fn ([*]const u16, u32, *?HSTRING) callconv(.winapi) HRESULT,
+    WindowsDeleteString: *const fn (?HSTRING) callconv(.winapi) HRESULT,
+    WindowsGetStringRawBuffer: *const fn (?HSTRING, ?*u32) callconv(.winapi) ?[*]const u16,
+};
+
+/// A table of functions `T` found by name in the System32 DLLs `dlls` on
+/// the first `get`, from any thread. Every non-optional function must be
+/// found, or `get` returns null from then on.
+pub fn Lib(comptime T: type, comptime dlls: []const []const u8) type {
+    return struct {
+        var fns: T = undefined;
+        var state = std.atomic.Value(u8).init(unloaded);
+
+        pub fn get() ?*const T {
+            return if (once(&state, T, &fns, dlls)) &fns else null;
+        }
+    };
+}
+
+pub const ghost = Lib(Ghost, &.{ "user32.dll", "shcore.dll" }).get;
+pub const msgs = Lib(Msgs, &.{"user32.dll"}).get;
+pub const gdi = Lib(Gdi, &.{ "user32.dll", "gdi32.dll", "shcore.dll" }).get;
+pub const winrt = Lib(WinRt, &.{"combase.dll"}).get;
+
+pub const RTL_OSVERSIONINFOW = extern struct {
+    dwOSVersionInfoSize: u32 = @sizeOf(RTL_OSVERSIONINFOW),
+    dwMajorVersion: u32 = 0,
+    dwMinorVersion: u32 = 0,
+    dwBuildNumber: u32 = 0,
+    dwPlatformId: u32 = 0,
+    szCSDVersion: [128]u16 = @splat(0),
+};
+
+var os_build = std.atomic.Value(u32).init(0);
+
+/// The Windows build number (19041 is Windows 10 2004), from ntdll's
+/// RtlGetVersion, which no compatibility manifest changes; 0 when it cannot
+/// be read. ntdll is in every process, so it is found, not loaded.
+pub fn osBuild() u32 {
+    const known = os_build.load(.monotonic);
+    if (known != 0) return known;
+    const nt = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll")) orelse return 0;
+    const sym = GetProcAddress(nt, "RtlGetVersion") orelse return 0;
+    const get: *const fn (*RTL_OSVERSIONINFOW) callconv(.winapi) i32 = @ptrCast(@alignCast(sym));
+    var v: RTL_OSVERSIONINFOW = .{};
+    if (get(&v) != 0) return 0;
+    os_build.store(v.dwBuildNumber, .monotonic);
+    return v.dwBuildNumber;
 }
 
 /// Releases any COM object declared here.
@@ -407,6 +655,12 @@ comptime {
     std.debug.assert(@sizeOf(INPUT) == if (ptr == 8) 40 else 28);
     std.debug.assert(@sizeOf(SHELLEXECUTEINFOW) == if (ptr == 8) 112 else 60);
     std.debug.assert(@sizeOf(WIN32_FIND_DATAW) == 592);
+    std.debug.assert(@sizeOf(MSG) == if (ptr == 8) 48 else 32);
+    std.debug.assert(@sizeOf(GUITHREADINFO) == if (ptr == 8) 72 else 48);
+    std.debug.assert(@sizeOf(WNDCLASSEXW) == if (ptr == 8) 80 else 48);
+    std.debug.assert(@sizeOf(BITMAPINFOHEADER) == 40);
+    std.debug.assert(@sizeOf(BLENDFUNCTION) == 4);
+    std.debug.assert(@sizeOf(RTL_OSVERSIONINFOW) == 276);
     std.debug.assert(slotOf(IUnknownVtbl, "Release") == 2);
     std.debug.assert(slotOf(Automation.Vtbl, "ElementFromHandleBuildCache") == 10);
     std.debug.assert(slotOf(Automation.Vtbl, "get_ControlViewCondition") == 18);

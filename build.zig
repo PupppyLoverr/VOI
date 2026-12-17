@@ -143,6 +143,7 @@ pub fn build(b: *std.Build) void {
     app_lib_step.dependOn(&b.addInstallArtifact(app_lib, .{}).step);
 
     addGlideSteps(b, target, optimize);
+    addGlideBench(b, target, optimize);
 
     // A single-threaded build that reaches the gateway's cancel watcher must
     // not compile, because the watcher runs beside its request
@@ -1124,6 +1125,26 @@ fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
         break :blk created;
     };
     mod.addImport("cold_blobs", cold_blobs);
+}
+
+/// The Glide replay bench (src/glide/bench.zig): `zig build glide-bench --
+/// --backend fake --runs 50`. The live run needs a desktop with AT-SPI and
+/// gtk3-widget-factory; scripts/glide-bench.sh sets one up under Xvfb. The
+/// bench is its own executable, so it never adds to libvouy_glide.a.
+fn addGlideBench(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const bench = b.addExecutable(.{
+        .name = "glide-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/glide/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run = b.addRunArtifact(bench);
+    run.addPassthruArgs();
+    const step = b.step("glide-bench", "Replay the Glide task set and report step times (pass options after --)");
+    step.dependOn(&run.step);
 }
 
 /// The Glide computer-use engine (`src/glide/`) builds and tests on its own:

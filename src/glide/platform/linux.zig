@@ -10,6 +10,9 @@
 //!
 //! Handles stored in nodes are `AtspiAccessible*` with one reference each;
 //! `releaseHandle` drops it.
+//!
+//! On a Wayland session Live input goes through the xdg-desktop-portal
+//! RemoteDesktop interface instead of XTest (`linux_portal.zig`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,6 +22,11 @@ const at = @import("linux_atspi.zig");
 const x11 = @import("linux_x11.zig");
 const launch = @import("linux_launch.zig");
 const dbus = @import("linux_dbus.zig");
+const overlay_x11 = @import("overlay_x11.zig");
+const grab_x11 = @import("grab_x11.zig");
+const tess = @import("ocr_tesseract.zig");
+const ocr_words = @import("../ocr.zig");
+const portal = @import("linux_portal.zig");
 
 pub const name = "atspi+xtest";
 
@@ -140,7 +148,9 @@ pub fn probe() backend.Probe {
         "no AT-SPI bus: enable accessibility";
     if (x11.connect()) |_| {
         p.input = true;
-    } else |_| if (p.reason.len == 0) {
+    } else |_| if (x11.isWayland()) {
+        waylandProbe(&p);
+    } else if (p.reason.len == 0) {
         p.reason = x11.unavailableReason();
     }
     return p;
@@ -375,6 +385,7 @@ fn nowNs() u64 {
 }
 
 pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void {
+    wayland_input_failed = false;
     const f = try atspi();
     const t = try findTarget(f, opts.app);
     defer t.release(f);
@@ -396,7 +407,10 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
 
     var w: Walker = .{ .f = f, .b = b, .opts = opts, .clip = extents(f, t.window), .budget = opts.max_nodes *| 4 +| 64, .deadline = deadline };
     defer w.mark();
-    if (!intersects(w.clip, s.screen)) w.clip = s.screen;
+    w.scale = scaleOf(s.pid, w.clip, nowNs());
+    noteWaylandWindow(w.clip, s.screen);
+    if (@hasField(dom.Snapshot, "scale")) s.scale = @intCast(w.scale);
+    if (!intersects(w.clip, w.screen())) w.clip = w.screen();
     if (builtin.is_test) if (test_before_items) |hook| hook();
     var bulk = w.startBulk(t.app);
     defer if (bulk) |*items| items.deinit();
@@ -411,6 +425,266 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
         // The engine releases the handles of the nodes added so far.
         error.Stalled => return error.ActionFailed,
     };
+}
+
+/// The pid being watched for settle, and its unique name on the
+/// accessibility bus. 0 when nothing is watched or the app is not on the bus.
+var watch_pid: i64 = 0;
+var watch_sender: [128]u8 = undefined;
+var watch_sender_len: usize = 0;
+
+/// Settle: start counting AT-SPI change events from `pid` (see `Events` in
+/// `linux_dbus.zig`). Never blocks long: the first call opens a private bus
+/// connection and registers the event kinds (about 1-2 ms).
+pub fn watch(pid: i64) void {
+    const e = dbus.events() orelse return;
+    const now = nowNs();
+    if (pid != watch_pid or watch_sender_len == 0) {
+        watch_pid = 0;
+        watch_sender_len = senderOfPid(pid, &watch_sender) orelse 0;
+        if (watch_sender_len == 0) return e.unwatch();
+        watch_pid = pid;
+    }
+    e.watch(watch_sender[0..watch_sender_len], now);
+    // The name is not on the bus the private connection reached (libatspi
+    // found the app on another one): no events will come, so poll.
+    if (e.sender_len == 0) watch_pid = 0;
+}
+
+/// The count of change events from the watched app; null when there is no
+/// event source, so the engine polls the tree instead.
+pub fn changes() ?u64 {
+    if (watch_pid == 0) return null;
+    const e = dbus.events() orelse return null;
+    const n = e.changes();
+    // A lost connection, or one reopened since `watch`, counts nothing.
+    return if (e.dead or e.sender_len == 0) null else n;
+}
+
+pub fn unwatch() void {
+    const e = dbus.eventsIfOpen() orelse return;
+    watch_pid = 0;
+    e.unwatch();
+    e.tick(nowNs());
+}
+
+/// Takeover: the user's own key presses, button presses and pointer moves
+/// (XInput 2 raw events; Vouy's XTest input is not counted). Null on Wayland
+/// or without XInput 2.
+pub fn userInputs() ?u64 {
+    if (dbus.eventsIfOpen()) |e| e.tick(nowNs());
+    return x11.userInputs();
+}
+
+/// The front app's pid from X11 (the active window, else the window that
+/// takes keys), a few round trips, so the engine arms a settle wait without
+/// reading the tree. Null on Wayland, and when the front window is Vouy's
+/// own: `capture` skips Vouy, so the engine's read finds the app behind it.
+pub fn frontPid() ?i64 {
+    const pid: i64 = switch (x11.activeWindow()) {
+        .pid => |p| p,
+        else => x11.focusPid() orelse return null,
+    };
+    if (pid <= 0 or pid == std.c.getpid()) return null;
+    return pid;
+}
+
+/// Why `ghostInput` is unsupported on Linux.
+pub const ghost_input_reason = "X11 has no way to send pointer or key input to one app without moving the user's pointer or focus (XSendEvent input is ignored by GTK and Qt); element actions over AT-SPI already work in the background";
+
+/// Ghost pointer and keys. X11 cannot deliver synthetic input to a window
+/// without moving the shared pointer or keyboard focus: XTest is global, and
+/// XSendEvent events carry send_event, which GTK 3/4 and Qt drop for input.
+/// AT-SPI element actions (`perform`) are Linux's ghost path.
+pub fn ghostInput(ev: backend.InputEvent, pid: i64) backend.Error!void {
+    _ = ev;
+    _ = pid;
+    return error.Unsupported;
+}
+
+/// OCR for windows that expose nothing: reads `pid`'s own X window inside
+/// `window` (the agent cursor taken off first; parts other windows cover
+/// painted flat, see `grab_x11.grabWindow`) and runs Tesseract on it.
+pub fn ocr(b: *dom.Builder, window: dom.Rect, pid: i64) backend.Error!void {
+    ocr_refusal = null;
+    if (tess.unavailableReason() != null) return error.Unsupported;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    overlay_x11.pause(true);
+    const got = grab_x11.grabWindow(a, window, pid);
+    overlay_x11.pause(false);
+    const g = switch (got) {
+        .image => |g| g,
+        .refused => |why| {
+            ocr_refusal = why;
+            return error.Unsupported;
+        },
+    };
+    var words: std.ArrayList(ocr_words.Word) = .empty;
+    try tess.recognize(a, g, &words);
+    _ = try ocr_words.addWords(b, words.items, .{ .origin_x = g.x, .origin_y = g.y });
+}
+
+/// `ocr` reads only the app's own window pixels, never another app's.
+pub const ocr_reads_window = true;
+
+/// Why the last `ocr` call read nothing (`grab_x11.grabWindow`), for
+/// `ocrUnavailableReason`; cleared by each call.
+var ocr_refusal: ?[]const u8 = null;
+
+/// Why `ocr` is unavailable, or null.
+pub fn ocrUnavailableReason() ?[]const u8 {
+    if (ocr_refusal) |why| return why;
+    if (std.c.getenv("WAYLAND_DISPLAY") != null or std.c.getenv("DISPLAY") == null) return grab_x11.unavailableReason();
+    return tess.unavailableReason();
+}
+
+/// The agent cursor, halo, target ring and callout (`overlay_x11.zig`).
+pub fn overlay(cmd: backend.Overlay) void {
+    overlay_x11.command(cmd);
+}
+
+/// Takes the overlay off the screen for the app's own screenshot, or puts
+/// it back. Counted with the OCR grab's pauses, so the two may overlap.
+pub fn overlayPause(on: bool) void {
+    overlay_x11.pause(on);
+}
+
+/// The unique bus name of the AT-SPI app with process id `pid`.
+fn senderOfPid(pid: i64, buf: []u8) ?usize {
+    if (pid <= 0) return null;
+    const f = atspi() catch return null;
+    if (last) |l| if (pidOf(f, l.app) == pid) return copyBusName(l.app, buf);
+    const n = childCount(f, desktop.?);
+    var i: c_int = 0;
+    while (i < n) : (i += 1) {
+        const app = child(f, desktop.?, i) orelse continue;
+        defer f.unref(app);
+        if (pidOf(f, app) == pid) return copyBusName(app, buf);
+    }
+    return null;
+}
+
+fn copyBusName(app: *Acc, buf: []u8) ?usize {
+    const b = at.busOf(app) orelse return null;
+    const s = std.mem.span(b.name);
+    if (s.len == 0 or s.len > buf.len) return null;
+    @memcpy(buf[0..s.len], s);
+    return s.len;
+}
+
+/// HiDPI on X11: GTK with GDK_SCALE >= 2 (or a scaling factor from
+/// XSETTINGS) reports AT-SPI extents in logical pixels, while X input and
+/// the X screen size are device pixels. The scale of an app is the integer
+/// ratio of its X window (or of the window manager's frame around it) to its
+/// AT-SPI window (within 3%), else GDK_SCALE from its environment, else the
+/// XSETTINGS Gdk/WindowScalingFactor (GDK_SCALE overrides it in GTK), else
+/// 1. Cached per pid for `ttl_ns`.
+const Scales = struct {
+    list: [8]struct { pid: i64 = 0, scale: u8 = 1, until: u64 = 0 } = @splat(.{}),
+    next: usize = 0,
+
+    const ttl_ns: u64 = 10 * std.time.ns_per_s;
+
+    fn get(sc: *const Scales, pid: i64, now: u64) ?u8 {
+        for (sc.list) |e| if (e.pid == pid and now < e.until) return e.scale;
+        return null;
+    }
+
+    fn put(sc: *Scales, pid: i64, scale: u8, now: u64) void {
+        for (&sc.list) |*e| if (e.pid == pid) {
+            e.* = .{ .pid = pid, .scale = scale, .until = now +| ttl_ns };
+            return;
+        };
+        sc.list[sc.next] = .{ .pid = pid, .scale = scale, .until = now +| ttl_ns };
+        sc.next = (sc.next + 1) % sc.list.len;
+    }
+};
+var scales: Scales = .{};
+/// How the last scale was found, for the live test.
+var scale_source: enum { none, ratio, env, xsettings, default } = .none;
+
+/// The integer factor (1 to 4) by which `dev` is larger than `logical` in
+/// both width and height, within 3%; null when there is none.
+fn ratioScale(logical: dom.Rect, dev: dom.Rect) ?u8 {
+    if (logical.w < 8 or logical.h < 8 or dev.w < 8 or dev.h < 8) return null;
+    const rw = @as(f64, @floatFromInt(dev.w)) / @as(f64, @floatFromInt(logical.w));
+    const rh = @as(f64, @floatFromInt(dev.h)) / @as(f64, @floatFromInt(logical.h));
+    const k = @round(rw);
+    if (k < 1 or k > 4) return null;
+    if (@abs(rw - k) > 0.03 * k or @abs(rh - k) > 0.03 * k) return null;
+    return @intFromFloat(k);
+}
+
+/// The scale for `pid`, whose AT-SPI window has `window` extents.
+fn scaleOf(pid: i64, window: dom.Rect, now: u64) i32 {
+    // Only X11 input takes device pixels; Wayland input goes through the
+    // portal in the compositor's logical pixels.
+    if (pid <= 0 or x11.isWayland()) return 1;
+    if (scales.get(pid, now)) |k| return k;
+    var buf: [16]x11.PidWindow = undefined;
+    var k = windowScale(window, x11.windowsOfPid(pid, &buf));
+    scale_source = .ratio;
+    if (k == 0) {
+        scale_source = .env;
+        k = envScale(pid) orelse 0;
+    }
+    if (k == 0) {
+        scale_source = .xsettings;
+        k = x11.xsettingsScale() orelse 0;
+    }
+    if (k == 0) {
+        scale_source = .default;
+        k = 1;
+    }
+    scales.put(pid, k, now);
+    return k;
+}
+
+/// The ratio scale of an AT-SPI window against the app's X windows, or 0.
+/// Prefers an X window at the same place, then any. The client area is
+/// tried before the frame: GTK 3 reports a server-decorated window with its
+/// title bar and borders.
+fn windowScale(window: dom.Rect, wins: []const x11.PidWindow) u8 {
+    var k: u8 = 0;
+    for (wins) |w| for ([2]dom.Rect{ w.client, w.frame }) |r| if (ratioScale(window, r)) |q| {
+        if (@divTrunc(r.x, q) == window.x and @divTrunc(r.y, q) == window.y) return q;
+        if (k == 0) k = q;
+    };
+    return k;
+}
+
+/// GDK_SCALE from /proc/<pid>/environ (1 to 4), when readable.
+fn envScale(pid: i64) ?u8 {
+    var path: [40]u8 = undefined;
+    const p = std.fmt.bufPrint(&path, "/proc/{d}/environ\x00", .{pid}) catch return null;
+    const fd = std.c.open(@ptrCast(p.ptr), .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [16384]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = std.c.read(fd, buf[n..].ptr, buf.len - n);
+        if (r <= 0) break;
+        n += @intCast(r);
+    }
+    return parseGdkScale(buf[0..n]);
+}
+
+fn parseGdkScale(environ: []const u8) ?u8 {
+    var it = std.mem.splitScalar(u8, environ, 0);
+    while (it.next()) |kv| {
+        if (!std.mem.startsWith(u8, kv, "GDK_SCALE=")) continue;
+        const v = std.fmt.parseInt(u8, kv["GDK_SCALE=".len..], 10) catch return null;
+        return if (v >= 1 and v <= 4) v else null;
+    }
+    return null;
+}
+
+fn scaleRect(r: dom.Rect, k: i32) dom.Rect {
+    if (k == 1) return r;
+    return .{ .x = clamp32(@as(i64, r.x) * k), .y = clamp32(@as(i64, r.y) * k), .w = clamp32(@as(i64, r.w) * k), .h = clamp32(@as(i64, r.h) * k) };
 }
 
 /// Called between GetItems and the prefetch; the live test stops the app here.
@@ -469,8 +743,17 @@ const Walker = struct {
     conn: *anyopaque = undefined,
     bus_name: [*:0]const u8 = "",
     num: [32]u8 = undefined,
+    /// Device pixels per AT-SPI pixel (`scaleOf`). The walk and its clip stay
+    /// in AT-SPI's logical pixels; node bounds are multiplied at emit time.
+    scale: i32 = 1,
 
     const Error = error{ OutOfMemory, Full, Stalled };
+
+    /// The screen in the walk's logical pixels.
+    fn screen(w: *const Walker) dom.Rect {
+        const s = w.b.snap.screen;
+        return .{ .x = @divTrunc(s.x, w.scale), .y = @divTrunc(s.y, w.scale), .w = @divTrunc(s.w, w.scale), .h = @divTrunc(s.h, w.scale) };
+    }
 
     /// The window as the first root, as on the other platforms, then the
     /// app's shown menus, combo lists and popovers (separate top-levels),
@@ -482,7 +765,7 @@ const Walker = struct {
         try w.visit(window, w.item(window), null, 0);
         // A window that did not answer is not an empty window.
         if (w.b.snap.nodes.items.len == before) w.cut = true;
-        w.clip = w.b.snap.screen;
+        w.clip = w.screen();
         try w.popups(app, window);
     }
 
@@ -698,7 +981,7 @@ const Walker = struct {
         var own: at.Owned = .{};
         defer own.free(f);
         var node = w.describe(obj, p, &own);
-        node.bounds = rect;
+        node.bounds = scaleRect(rect, w.scale);
         node.states.offscreen = !visible or outside;
         node.actions.scroll = node.states.offscreen and !rect.isEmpty();
         node.parent = parent;
@@ -955,7 +1238,85 @@ pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {
 }
 
 pub fn input(ev: backend.InputEvent) backend.Error!void {
-    return x11.input(ev);
+    if (!x11.isWayland()) return x11.input(ev);
+    return waylandInput(ev);
+}
+
+// Wayland: Live input goes through the xdg-desktop-portal RemoteDesktop
+// session (`linux_portal.zig`) for every app. XTest is never used there:
+// it reaches only XWayland windows, and this backend cannot tell per app
+// whether the target is an X client. Element actions stay on AT-SPI.
+
+/// Set when the last Wayland input failed, so `probe` (which the engine
+/// asks for the reason right after) puts the input reason first.
+var wayland_input_failed = false;
+/// The last captured window reported its origin at 0,0 without covering
+/// the screen: on Wayland many toolkits report window-relative positions.
+var window_relative = false;
+
+pub const window_relative_reason = "this app reports window-relative positions on Wayland, so Vouy cannot click by position here; element actions still work";
+
+/// True when `window` sits at 0,0 but does not cover the whole screen. On
+/// Wayland a native client does not know where its window is, and GTK and
+/// Qt then report every window at 0,0, so its positions are not screen
+/// positions. A window that fills the screen at 0,0 is right either way.
+fn windowRelative(window: dom.Rect, screen: dom.Rect) bool {
+    if (window.x != 0 or window.y != 0 or window.w <= 0 or window.h <= 0) return false;
+    return !(screen.w > 0 and screen.h > 0 and window.w >= screen.w and window.h >= screen.h);
+}
+
+/// Called by `capture` with the target window (and by the portal test).
+pub fn noteWaylandWindow(window: dom.Rect, screen: dom.Rect) void {
+    window_relative = x11.isWayland() and windowRelative(window, screen);
+}
+
+/// `VOUY_GLIDE_PORTAL=0` turns the portal path off (input is then
+/// `unsupported` on Wayland, as before it existed).
+fn portalOff() bool {
+    const v = std.c.getenv("VOUY_GLIDE_PORTAL") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+fn waylandInput(ev: backend.InputEvent) backend.Error!void {
+    if (portalOff()) return error.Unsupported;
+    const pointer = switch (ev) {
+        .key, .text => false,
+        else => true,
+    };
+    // Clicking at window-relative positions would hit the wrong place.
+    if (pointer and window_relative) {
+        wayland_input_failed = true;
+        return error.Unsupported;
+    }
+    portal.input(ev) catch |e| {
+        wayland_input_failed = true;
+        return e;
+    };
+    wayland_input_failed = false;
+}
+
+pub const portal_hint = "Wayland session: Live input goes through the desktop portal, which asks once in a system dialog";
+
+/// On Wayland `input` is true when a desktop portal is on the session bus
+/// (running or D-Bus activatable) and has not been found to lack
+/// RemoteDesktop: the app then routes Live input to the engine, which
+/// posts it through the portal. The reason says where the portal stands
+/// (the dialog is open, it was declined, the app reports window-relative
+/// positions), so an `input: true` probe may still carry a reason.
+fn waylandProbe(p: *backend.Probe) void {
+    const off = portalOff();
+    p.input = !off and portal.current() != .missing and portal.onBus();
+    const r: []const u8 = if (off)
+        x11.unavailableReason()
+    else if (window_relative)
+        window_relative_reason
+    else if (portal.reason()) |why|
+        why
+    else if (!p.input)
+        portal.no_portal_reason
+    else
+        portal_hint;
+    if (p.reason.len == 0 or wayland_input_failed) p.reason = r;
 }
 
 pub fn releaseHandle(handle: usize) void {
@@ -977,6 +1338,11 @@ test {
     _ = x11;
     _ = launch;
     _ = dbus;
+    _ = @import("../raster.zig");
+    _ = overlay_x11;
+    _ = grab_x11;
+    _ = tess;
+    _ = portal;
 }
 
 test "the walk stops at its deadline or budget and is marked cut" {
@@ -1055,6 +1421,41 @@ test "formatNumber and parseNumber" {
     try std.testing.expectEqual(@as(?f64, null), parseNumber("hello"));
 }
 
+test "HiDPI scale through a window manager frame" {
+    // Device client 1600x1200 under a frame with a 60 px title bar; GTK 3
+    // reports the frame, in logical pixels (2x).
+    const wins = [_]x11.PidWindow{
+        .{ .client = .{ .x = 0, .y = 0, .w = 300, .h = 200 }, .frame = .{ .x = 0, .y = 0, .w = 300, .h = 200 } },
+        .{ .client = .{ .x = 8, .y = 68, .w = 1600, .h = 1200 }, .frame = .{ .x = 4, .y = 8, .w = 1608, .h = 1264 } },
+    };
+    const window: dom.Rect = .{ .x = 2, .y = 4, .w = 804, .h = 632 };
+    try std.testing.expectEqual(@as(?u8, null), ratioScale(window, wins[1].client));
+    try std.testing.expectEqual(@as(u8, 2), windowScale(window, &wins));
+    // The client area still wins when it matches.
+    try std.testing.expectEqual(@as(u8, 2), windowScale(.{ .x = 4, .y = 34, .w = 800, .h = 600 }, wins[1..]));
+    try std.testing.expectEqual(@as(u8, 0), windowScale(.{ .x = 0, .y = 0, .w = 500, .h = 500 }, wins[1..]));
+}
+
+test "HiDPI scale from window ratio and GDK_SCALE" {
+    try std.testing.expectEqual(@as(?u8, 2), ratioScale(.{ .w = 600, .h = 400 }, .{ .w = 1200, .h = 800 }));
+    try std.testing.expectEqual(@as(?u8, 2), ratioScale(.{ .w = 600, .h = 400 }, .{ .w = 1210, .h = 806 }));
+    try std.testing.expectEqual(@as(?u8, 1), ratioScale(.{ .w = 600, .h = 400 }, .{ .w = 604, .h = 400 }));
+    try std.testing.expectEqual(@as(?u8, null), ratioScale(.{ .w = 600, .h = 400 }, .{ .w = 900, .h = 600 }));
+    try std.testing.expectEqual(@as(?u8, null), ratioScale(.{ .w = 600, .h = 400 }, .{ .w = 1200, .h = 400 }));
+    try std.testing.expectEqual(@as(?u8, null), ratioScale(.{}, .{ .w = 1200, .h = 400 }));
+    try std.testing.expectEqual(@as(?u8, 2), parseGdkScale("HOME=/root\x00GDK_SCALE=2\x00X=1"));
+    try std.testing.expectEqual(@as(?u8, null), parseGdkScale("GDK_SCALE=9\x00"));
+    try std.testing.expectEqual(@as(?u8, null), parseGdkScale("GDK_DPI_SCALE=2\x00"));
+    const r = scaleRect(.{ .x = 10, .y = 20, .w = 30, .h = 40 }, 2);
+    try std.testing.expectEqual(@as(i32, 20), r.x);
+    try std.testing.expectEqual(@as(i32, 80), r.h);
+    var sc: Scales = .{};
+    sc.put(42, 2, 0);
+    try std.testing.expectEqual(@as(?u8, 2), sc.get(42, 1));
+    try std.testing.expectEqual(@as(?u8, null), sc.get(42, Scales.ttl_ns + 1));
+    try std.testing.expectEqual(@as(?u8, null), sc.get(7, 1));
+}
+
 test "narrow and probes" {
     const view: dom.Rect = .{ .x = 0, .y = 100, .w = 600, .h = 400 };
     try std.testing.expectEqual(dom.Rect{ .x = 10, .y = 150, .w = 590, .h = 350 }, narrow(view, .{ .x = 10, .y = 150, .w = 2000, .h = 2000 }));
@@ -1067,6 +1468,18 @@ test "narrow and probes" {
     try std.testing.expectEqual([2]i32{ 8, 450 }, p[7]);
     const q = probes(.{ .x = max, .y = max, .w = max, .h = max });
     try std.testing.expectEqual([2]i32{ max, max }, q[0]);
+}
+
+test "Wayland windows reported at 0,0 are window-relative" {
+    const screen: dom.Rect = .{ .w = 1920, .h = 1080 };
+    try std.testing.expect(windowRelative(.{ .w = 800, .h = 600 }, screen));
+    // Maximized under a top or bottom panel: still cannot be told apart.
+    try std.testing.expect(windowRelative(.{ .w = 1920, .h = 1040 }, screen));
+    try std.testing.expect(windowRelative(.{ .w = 800, .h = 600 }, .{}));
+    // Full screen at 0,0 is right either way; elsewhere is a real position.
+    try std.testing.expect(!windowRelative(.{ .w = 1920, .h = 1080 }, screen));
+    try std.testing.expect(!windowRelative(.{ .x = 40, .y = 32, .w = 800, .h = 600 }, screen));
+    try std.testing.expect(!windowRelative(.{}, screen));
 }
 
 test "intersects with garbage extents" {
@@ -1337,6 +1750,324 @@ test "live: gtk3-widget-factory over AT-SPI and XTest" {
     }
 }
 
+// Takeover: Vouy's own XTest clicks, keys and moves are never counted as
+// the user's input.
+test "live: XTest input is not user input" {
+    if (std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    const t = std.testing;
+    _ = x11.connect() catch return error.SkipZigTest;
+    var t0 = std.Io.Clock.awake.now(io);
+    const base = userInputs() orelse return error.NoXInput2;
+    std.debug.print("\nuserInputs first call: {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
+    var s = try Live.capture(io);
+    defer s.deinit();
+    const toggle = s.find(.button, "togglebutton", true) orelse return error.NoToggle;
+    const b = toggle.bounds;
+    try input(.{ .move = .{ .x = 5, .y = 5 } });
+    try input(.{ .move = .{ .x = 600, .y = 500 } });
+    for ([_]bool{ !toggle.states.checked, toggle.states.checked }) |want| {
+        try input(.{ .click = .{ .x = b.centerX(), .y = b.centerY() } });
+        try t.expect(try Live.waitFor(io, toggle, "checked", want));
+    }
+    try input(.{ .key = .{ .key = "shift" } });
+    try std.Io.sleep(io, .fromMicroseconds(100_000), .awake);
+    t0 = std.Io.Clock.awake.now(io);
+    const after = userInputs().?;
+    std.debug.print("userInputs after XTest moves, 2 clicks, 1 key: {d} -> {d} ({d:.3} ms)\n", .{ base, after, ms(t0, std.Io.Clock.awake.now(io)) });
+    try t.expectEqual(base, after);
+    try t.expectError(error.Unsupported, ghostInput(.{ .click = .{ .x = 1, .y = 1 } }, s.snap.pid));
+}
+
+// OCR: the widget factory's own labels come back as clickable text nodes at
+// the right place.
+test "live: OCR of a window through Tesseract" {
+    if (std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    const t = std.testing;
+    if (ocrUnavailableReason()) |why| {
+        std.debug.print("\nOCR unavailable: {s}\n", .{why});
+        return error.SkipZigTest;
+    }
+    var s = try Live.capture(io);
+    defer s.deinit();
+    const box = s.find(.checkbox, "checkbutton", true) orelse return error.NoCheckbox;
+    var snap = dom.Snapshot.init(t.allocator);
+    defer snap.deinit();
+    var b: dom.Builder = .{ .snap = &snap, .max_nodes = 2000 };
+    const win = s.snap.nodes.items[0];
+    _ = try b.add(.{ .role = .window, .name = win.name, .bounds = win.bounds });
+    const t0 = std.Io.Clock.awake.now(io);
+    try ocr(&b, win.bounds, s.snap.pid);
+    const took = ms(t0, std.Io.Clock.awake.now(io));
+    var found = false;
+    var printed: usize = 0;
+    for (snap.nodes.items[1..]) |n| {
+        try t.expectEqual(dom.Node.Source.ocr, n.source);
+        if (printed < 12) {
+            std.debug.print("  ocr \"{s}\" {d},{d} {d}x{d}\n", .{ n.name, n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h });
+            printed += 1;
+        }
+        if (std.mem.indexOf(u8, n.name, "checkbutton") != null) {
+            const cx = n.bounds.centerX();
+            const cy = n.bounds.centerY();
+            if (cx >= box.bounds.x and cx < box.bounds.x + box.bounds.w and cy >= box.bounds.y and cy < box.bounds.y + box.bounds.h) found = true;
+        }
+    }
+    std.debug.print("OCR of {d}x{d}: {d} text nodes in {d:.1} ms\n", .{ win.bounds.w, win.bounds.h, snap.nodes.items.len - 1, took });
+    try t.expect(found);
+}
+
+/// Starts `argv[0]` with the environment unchanged; the caller kills it.
+fn spawnPlain(argv: [*:null]const ?[*:0]const u8) std.c.pid_t {
+    const E = struct {
+        extern "c" fn _exit(code: c_int) noreturn;
+    };
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.execve(argv[0].?, argv, std.c.environ);
+        E._exit(127);
+    }
+    return pid;
+}
+
+fn stopChild(pid: std.c.pid_t) void {
+    if (pid <= 0) return;
+    _ = std.c.kill(pid, .TERM);
+    var st: c_int = 0;
+    _ = std.c.waitpid(pid, &st, 0);
+}
+
+fn runChild(argv: [*:null]const ?[*:0]const u8) bool {
+    const pid = spawnPlain(argv);
+    if (pid <= 0) return false;
+    var st: c_int = 0;
+    _ = std.c.waitpid(pid, &st, 0);
+    return st == 0;
+}
+
+// The overlay draws the agent cursor, ring and callout without taking input:
+// a click at the ring's centre still reaches the app below.
+test "live: overlay cursor, ring and callout on X11" {
+    if (std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    const t = std.testing;
+    _ = x11.connect() catch return error.SkipZigTest;
+    const comp_argv = [_:null]?[*:0]const u8{ "/usr/bin/xcompmgr", null };
+    // GLIDE_OVERLAY_NO_COMP=1 tests the shaped windows used without a compositor.
+    const want_comp = std.c.getenv("GLIDE_OVERLAY_NO_COMP") == null;
+    var comp: std.c.pid_t = if (want_comp and std.c.access("/usr/bin/xcompmgr", 1) == 0) spawnPlain(&comp_argv) else 0;
+    defer stopChild(comp);
+    try std.Io.sleep(io, .fromMicroseconds(400_000), .awake);
+    var s = try Live.capture(io);
+    defer s.deinit();
+    const toggle = s.find(.button, "togglebutton", true) orelse return error.NoToggle;
+    const b = toggle.bounds;
+    var t0 = std.Io.Clock.awake.now(io);
+    overlay(.{ .config = .{ .enable = true, .accent = 0x2563eb, .bg = 0x0a0e17, .fg = 0xf0f4fa, .reduce_motion = false } });
+    overlay(.{ .ring = .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h, .label = "Click togglebutton" } });
+    overlay(.{ .point = .{ .x = b.centerX(), .y = b.centerY(), .press = true, .ghost = false } });
+    std.debug.print("\noverlay: started and 3 commands in {d:.2} ms (composited={})\n", .{ ms(t0, std.Io.Clock.awake.now(io)), comp > 0 });
+    try t.expect(overlay_x11.running());
+    try std.Io.sleep(io, .fromMicroseconds(150_000), .awake);
+    if (std.c.getenv("GLIDE_OVERLAY_SHOT")) |path| {
+        const argv = [_:null]?[*:0]const u8{ "/usr/bin/import", "-window", "root", path, null };
+        std.debug.print("screenshot {s}: {}\n", .{ path, runChild(&argv) });
+    }
+    // Click-through: a real click at the ring's centre toggles the button.
+    for ([_]bool{ !toggle.states.checked, toggle.states.checked }) |want| {
+        overlay(.{ .point = .{ .x = b.centerX(), .y = b.centerY(), .press = true, .ghost = false } });
+        try input(.{ .click = .{ .x = b.centerX(), .y = b.centerY() } });
+        try t.expect(try Live.waitFor(io, toggle, "checked", want));
+    }
+    // Paused for an OCR grab: the windows go away and come back.
+    t0 = std.Io.Clock.awake.now(io);
+    overlay_x11.pause(true);
+    std.debug.print("overlay pause: {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
+    overlay_x11.pause(false);
+    // The app's screenshot pause (the `overlay` op's `pause`) nests with
+    // an OCR grab's: both are counted.
+    t0 = std.Io.Clock.awake.now(io);
+    overlayPause(true);
+    const shot_ms = ms(t0, std.Io.Clock.awake.now(io));
+    overlay_x11.pause(true);
+    overlay_x11.pause(false);
+    overlayPause(false);
+    std.debug.print("overlay pause for a screenshot: {d:.2} ms\n", .{shot_ms});
+    try t.expect(shot_ms < 200);
+    // A target far taller than the screen (a scrolled list's full height):
+    // the ring window is cut to the screen and the thread keeps up, so the
+    // pause is acknowledged well before its 80 ms limit.
+    overlay(.{ .ring = .{ .x = b.x, .y = b.y, .w = 600, .h = 24000, .label = "Click list" } });
+    try std.Io.sleep(io, .fromMicroseconds(100_000), .awake);
+    t0 = std.Io.Clock.awake.now(io);
+    overlay_x11.pause(true);
+    const tall_ms = ms(t0, std.Io.Clock.awake.now(io));
+    overlay_x11.pause(false);
+    std.debug.print("overlay pause with a 600x24000 ring: {d:.2} ms\n", .{tall_ms});
+    try t.expect(tall_ms < 80);
+    // The compositor stops: the overlay follows (shaped windows, no black
+    // boxes) and clicks still pass through.
+    if (comp > 0) {
+        stopChild(comp);
+        comp = 0;
+        var waited: usize = 0;
+        while (overlay_x11.composited() and waited < 100) : (waited += 1) try std.Io.sleep(io, .fromMicroseconds(10_000), .awake);
+        std.debug.print("overlay after the compositor stopped: composited={} within {d} ms\n", .{ overlay_x11.composited(), waited * 10 });
+        try t.expect(!overlay_x11.composited());
+        for ([_]bool{ !toggle.states.checked, toggle.states.checked }) |want| {
+            overlay(.{ .point = .{ .x = b.centerX(), .y = b.centerY(), .press = true, .ghost = false } });
+            try input(.{ .click = .{ .x = b.centerX(), .y = b.centerY() } });
+            try t.expect(try Live.waitFor(io, toggle, "checked", want));
+        }
+    }
+    overlay(.hide);
+    overlay(.{ .config = .{ .enable = false, .accent = 0x2563eb, .bg = 0x0a0e17, .fg = 0xf0f4fa, .reduce_motion = false } });
+}
+
+/// Starts `argv[0]` with GDK_SCALE=2; the caller kills it.
+fn spawnScaled(argv: [*:null]const ?[*:0]const u8) std.c.pid_t {
+    const E = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn _exit(code: c_int) noreturn;
+    };
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = E.setenv("GDK_SCALE", "2", 1);
+        _ = std.c.execve(argv[0].?, argv, std.c.environ);
+        E._exit(127);
+    }
+    return pid;
+}
+
+// Settle: AT-SPI events from the watched app arrive on the private
+// connection, and nothing is counted while the app is idle.
+test "live: settle events from AT-SPI" {
+    if (std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    const t = std.testing;
+    var s = try Live.capture(io);
+    defer s.deinit();
+    const box = s.find(.checkbox, "checkbutton", true) orelse return error.NoCheckbox;
+    try t.expectEqual(@as(?u64, null), changes());
+    var t0 = std.Io.Clock.awake.now(io);
+    watch(s.snap.pid);
+    std.debug.print("\nwatch: {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
+    const base = changes() orelse return error.NoEventSource;
+    // Idle: no events (wait 150 ms).
+    try std.Io.sleep(io, .fromMicroseconds(150_000), .awake);
+    const idle = changes().?;
+    std.debug.print("idle events in 150 ms: {d}\n", .{idle - base});
+    for (0..3) |round| {
+        const before = changes().?;
+        t0 = std.Io.Clock.awake.now(io);
+        try perform(box.handle, .toggle, "");
+        // Settle: wait for the first event, then 50 ms without one.
+        var first: f64 = -1;
+        var last_change = t0;
+        var n = before;
+        while (ms(t0, std.Io.Clock.awake.now(io)) < 1000) {
+            const c = changes().?;
+            const now = std.Io.Clock.awake.now(io);
+            if (c != n) {
+                if (first < 0) first = ms(t0, now);
+                n = c;
+                last_change = now;
+            } else if (first >= 0 and ms(last_change, now) >= 50) break;
+            try std.Io.sleep(io, .fromMicroseconds(1000), .awake);
+        }
+        std.debug.print("settle round {d}: {d} events, first after {d:.2} ms, last after {d:.2} ms\n", .{ round, n - before, first, ms(t0, last_change) });
+        try t.expect(n > before);
+    }
+    var c0 = std.Io.Clock.awake.now(io);
+    _ = changes();
+    std.debug.print("changes() with nothing queued: {d:.3} ms\n", .{ms(c0, std.Io.Clock.awake.now(io))});
+    // The box is back where it started after an odd number of toggles plus one more.
+    try perform(box.handle, .toggle, "");
+    c0 = std.Io.Clock.awake.now(io);
+    unwatch();
+    std.debug.print("unwatch: {d:.3} ms\n", .{ms(c0, std.Io.Clock.awake.now(io))});
+    try t.expectEqual(@as(?u64, null), changes());
+}
+
+// HiDPI: an app at GDK_SCALE=2 reports logical AT-SPI extents; the snapshot
+// must hold device pixels so a coordinate click lands on the element.
+test "live: GDK_SCALE=2 coordinates land on X11" {
+    if (std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    const t = std.testing;
+    _ = x11.connect() catch return error.SkipZigTest;
+    // GLIDE_SCALE_COMP=1: with a compositor GTK draws its shadow inside the
+    // X window (_GTK_FRAME_EXTENTS), which the ratio must leave out.
+    const comp_argv = [_:null]?[*:0]const u8{ "/usr/bin/xcompmgr", null };
+    const comp: std.c.pid_t = if (std.c.getenv("GLIDE_SCALE_COMP") != null) spawnPlain(&comp_argv) else 0;
+    defer stopChild(comp);
+    if (comp > 0) try std.Io.sleep(io, .fromMicroseconds(300_000), .awake);
+    const argv = [_:null]?[*:0]const u8{ "/usr/bin/gtk3-demo", null };
+    const pid = spawnScaled(&argv);
+    try t.expect(pid > 0);
+    defer {
+        _ = std.c.kill(pid, .TERM);
+        var st: c_int = 0;
+        _ = std.c.waitpid(pid, &st, 0);
+    }
+    var l: ?Live = null;
+    for (0..100) |_| {
+        try std.Io.sleep(io, .fromMicroseconds(100_000), .awake);
+        var c = Live.captureApp(io, "gtk3-demo") catch continue;
+        if (c.snap.nodes.items.len > 10 and c.snap.pid == pid) {
+            l = c;
+            break;
+        }
+        c.deinit();
+    }
+    var s = l orelse return error.NoScaledApp;
+    defer s.deinit();
+    var buf: [16]x11.PidWindow = undefined;
+    const pw = x11.windowsOfPid(pid, &buf);
+    var rects: [16]dom.Rect = undefined;
+    for (pw, 0..) |w, i| rects[i] = w.client;
+    const wins = rects[0..pw.len];
+    const win = s.snap.nodes.items[0];
+    std.debug.print("\nscaled app: pid {d}, scale {d} from {s}, window node {d},{d} {d}x{d}, {d} X windows\n", .{ pid, scales.get(pid, nowNs()) orelse 0, @tagName(scale_source), win.bounds.x, win.bounds.y, win.bounds.w, win.bounds.h, wins.len });
+    for (wins) |r| std.debug.print("  X window {d},{d} {d}x{d}\n", .{ r.x, r.y, r.w, r.h });
+    try t.expectEqual(@as(?u8, 2), scales.get(pid, nowNs()));
+    try t.expectEqual(@as(u8, 2), s.snap.scale);
+    // The window node is the X window, in device pixels.
+    try t.expect(wins.len >= 1);
+    try t.expectEqual(.ratio, scale_source);
+    try t.expect(@abs(wins[0].w - win.bounds.w) * 33 <= win.bounds.w);
+    try t.expect(@abs(wins[0].h - win.bounds.h) * 33 <= win.bounds.h);
+    // Click an unselected row of the demo list by its centre; it must become
+    // selected. At half the position (logical pixels) it would miss.
+    const screen = s.snap.screen;
+    var target: ?dom.Node = null;
+    for (s.snap.nodes.items) |n| {
+        if ((n.role != .tab and n.role != .cell) or n.states.selected or n.name.len == 0) continue;
+        if (n.bounds.x + n.bounds.w > screen.w or n.bounds.y + n.bounds.h > screen.h) continue;
+        target = n;
+        break;
+    }
+    const tab = target orelse {
+        for (s.snap.nodes.items) |n| if (n.bounds.x < screen.w and n.bounds.y < screen.h and n.name.len > 0)
+            std.debug.print("  {s} \"{s}\" {d},{d} {d}x{d} selected={}\n", .{ @tagName(n.role), n.name, n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h, n.states.selected });
+        return error.NoTab;
+    };
+    std.debug.print("clicking {s} \"{s}\" at {d},{d} ({d}x{d}, device pixels)\n", .{ @tagName(tab.role), tab.name, tab.bounds.centerX(), tab.bounds.centerY(), tab.bounds.w, tab.bounds.h });
+    try input(.{ .click = .{ .x = tab.bounds.centerX(), .y = tab.bounds.centerY() } });
+    const t0 = std.Io.Clock.awake.now(io);
+    for (0..60) |_| {
+        var again = try Live.captureApp(io, "gtk3-demo");
+        defer again.deinit();
+        if (again.same(tab, tab.role)) |n| if (n.states.selected) {
+            std.debug.print("  row selected after {d:.2} ms\n", .{ms(t0, std.Io.Clock.awake.now(io))});
+            return;
+        };
+        try std.Io.sleep(io, .fromMicroseconds(20_000), .awake);
+    }
+    return error.ClickMissed;
+}
+
 const backendCapture = capture;
 
 fn ms(a: std.Io.Timestamp, b: std.Io.Timestamp) f64 {
@@ -1354,11 +2085,15 @@ const Live = struct {
     }
 
     fn capture(io: std.Io) !Live {
+        return captureApp(io, "widget");
+    }
+
+    fn captureApp(io: std.Io, app: []const u8) !Live {
         var l: Live = .{ .snap = dom.Snapshot.init(std.testing.allocator), .ms = 0 };
         errdefer l.deinit();
         var b: dom.Builder = .{ .snap = &l.snap, .max_nodes = 2000 };
         const t0 = std.Io.Clock.awake.now(io);
-        try backendCapture(&b, .{ .app = "widget", .max_nodes = 2000 });
+        try backendCapture(&b, .{ .app = app, .max_nodes = 2000 });
         l.ms = ms(t0, std.Io.Clock.awake.now(io));
         return l;
     }

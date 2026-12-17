@@ -10,9 +10,10 @@
 //! const char *vouy_glide_version(void);
 //! ```
 //!
-//! `halt` and `resume` requests may be sent from any thread at any time,
-//! without the app's call lock, also while another call runs: they only
-//! touch an atomic latch. All other calls must not overlap; the app
+//! `halt`, `resume` and `overlay` requests may be sent from any thread at
+//! any time, without the app's call lock, also while another call runs: they
+//! only touch an atomic latch (and, for `overlay`, the backend's overlay,
+//! which queues the command for its own thread). All other calls must not overlap; the app
 //! serializes them behind one mutex. The request format is in
 //! `docs/glide-engine.md` and `api.zig`.
 

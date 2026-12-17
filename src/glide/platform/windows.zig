@@ -26,6 +26,8 @@ const backend = @import("../backend.zig");
 const dom = @import("../dom.zig");
 const w = @import("windows_sys.zig");
 const tables = @import("windows_tables.zig");
+const overlay_win32 = @import("overlay_win32.zig");
+const ocr_winrt = @import("ocr_winrt.zig");
 
 const Error = backend.Error;
 
@@ -752,6 +754,8 @@ fn showMenu(el: *w.Element) Error!void {
 const Batch = struct {
     items: [64]w.INPUT = undefined,
     len: usize = 0,
+    /// Where the last absolute move leaves the pointer, in screen pixels.
+    to: ?[2]i32 = null,
 
     fn push(bt: *Batch, in: w.INPUT) Error!void {
         if (bt.len == bt.items.len) try bt.flush();
@@ -765,8 +769,11 @@ const Batch = struct {
         if (bt.len == 0) return;
         const n = bt.len;
         bt.len = 0;
+        const sent = w.GetTickCount();
+        const done_n = w.api.SendInput(@intCast(n), &bt.items, @sizeOf(w.INPUT));
+        if (done_n > 0) noteOwnInput(sent, bt.to);
         // Another desktop (UAC, the lock screen) in front refuses input.
-        if (w.api.SendInput(@intCast(n), &bt.items, @sizeOf(w.INPUT)) != n) return error.PermissionDenied;
+        if (done_n != n) return error.PermissionDenied;
     }
 
     fn mouse(bt: *Batch, flags: u32, dx: i32, dy: i32, data: i32) Error!void {
@@ -777,9 +784,10 @@ const Batch = struct {
     fn moveTo(bt: *Batch, x: i32, y: i32) Error!void {
         const vx = w.api.GetSystemMetrics(w.SM_XVIRTUALSCREEN);
         const vy = w.api.GetSystemMetrics(w.SM_YVIRTUALSCREEN);
-        const nx = tables.absCoord(x, vx, w.api.GetSystemMetrics(w.SM_CXVIRTUALSCREEN));
-        const ny = tables.absCoord(y, vy, w.api.GetSystemMetrics(w.SM_CYVIRTUALSCREEN));
-        try bt.mouse(w.MOUSEEVENTF_MOVE | w.MOUSEEVENTF_ABSOLUTE | w.MOUSEEVENTF_VIRTUALDESK, nx, ny, 0);
+        const cx = w.api.GetSystemMetrics(w.SM_CXVIRTUALSCREEN);
+        const cy = w.api.GetSystemMetrics(w.SM_CYVIRTUALSCREEN);
+        try bt.mouse(w.MOUSEEVENTF_MOVE | w.MOUSEEVENTF_ABSOLUTE | w.MOUSEEVENTF_VIRTUALDESK, tables.absCoord(x, vx, cx), tables.absCoord(y, vy, cy), 0);
+        bt.to = .{ std.math.clamp(x, vx, vx +| @max(cx, 1) - 1), std.math.clamp(y, vy, vy +| @max(cy, 1) - 1) };
     }
 
     fn key(bt: *Batch, vk: tables.Vk, up: bool) Error!void {
@@ -903,6 +911,499 @@ fn keyCombo(bt: *Batch, key: []const u8, mods: backend.Modifiers) Error!void {
     m.ctrl = m.ctrl or bits & 2 != 0;
     m.alt = m.alt or bits & 4 != 0;
     try bt.combo(.{ .code = @intCast(scan & 0xFF) }, m);
+}
+
+// Ghost input: window messages posted to one control.
+
+/// Delivers `ev` to the control under the point (pointer events) or the
+/// focused control (keys, text) of `pid`'s window as posted window messages,
+/// so the user's pointer, the keyboard focus and the foreground window stay
+/// as they are. Only classic Win32 controls take this reliably (see
+/// `tables.ghostClass`); others return `error.Unsupported`. A control that
+/// reads `GetKeyState` or raw input may still ignore it. Modifier combos are
+/// not offered: posted messages cannot hold Ctrl or Alt down. Keys and text
+/// need the app to be active (see `focusTarget`), and text must not hold a
+/// tab or newline. Pointer events need Windows 10 1607 or later, which can
+/// tell a window's DPI. Compile-checked only.
+pub fn ghostInput(ev: backend.InputEvent, pid: i64) Error!void {
+    try sys();
+    const g = w.ghost() orelse return error.Unsupported;
+    const dpi = dpiAware();
+    defer dpiRestore(dpi);
+    switch (ev) {
+        .move => |m| {
+            const t = try pointTarget(g, pid, m.x, m.y);
+            const p = t.client(m.x, m.y);
+            try post(g, t.hwnd, tables.wm_mousemove, 0, tables.pointLparam(p[0], p[1]));
+        },
+        .click => |c| {
+            const t = try pointTarget(g, pid, c.x, c.y);
+            const p = t.client(c.x, c.y);
+            var msgs: [7]tables.Msg = undefined;
+            const dbl = g.GetClassLongW(t.hwnd, w.GCL_STYLE) & w.CS_DBLCLKS != 0;
+            const n = tables.clickMessages(&msgs, c.button, p[0], p[1], c.count, dbl);
+            for (msgs[0..n]) |m| try post(g, t.hwnd, m.msg, m.wparam, m.lparam);
+        },
+        .drag => |d| {
+            // After the press the control has the pointer, so every point
+            // is in its client coordinates, inside it or not.
+            const t = try pointTarget(g, pid, d.x, d.y);
+            const p = t.client(d.x, d.y);
+            try post(g, t.hwnd, tables.wm_mousemove, 0, tables.pointLparam(p[0], p[1]));
+            try post(g, t.hwnd, tables.wm_lbuttondown, tables.mk_lbutton, tables.pointLparam(p[0], p[1]));
+            const steps = 12;
+            for (1..steps + 1) |i| {
+                const q = t.client(tables.lerp(d.x, d.to_x, @intCast(i), steps), tables.lerp(d.y, d.to_y, @intCast(i), steps));
+                try post(g, t.hwnd, tables.wm_mousemove, tables.mk_lbutton, tables.pointLparam(q[0], q[1]));
+            }
+            const end = t.client(d.to_x, d.to_y);
+            try post(g, t.hwnd, tables.wm_lbuttonup, 0, tables.pointLparam(end[0], end[1]));
+        },
+        .scroll => |sc| {
+            // Wheel messages carry screen coordinates, which a control that
+            // is not per-monitor DPI aware reads in its own pixels.
+            const t = try pointTarget(g, pid, sc.x, sc.y);
+            var pt: w.POINT = .{ .x = sc.x, .y = sc.y };
+            if (t.dpi.scaled()) {
+                const logical = g.PhysicalToLogicalPointForPerMonitorDPI orelse return error.Unsupported;
+                if (logical(t.hwnd, &pt) == 0) return error.Unsupported;
+            }
+            const lp = tables.pointLparam(pt.x, pt.y);
+            if (sc.dy != 0) try post(g, t.hwnd, tables.wm_mousewheel, tables.wheelWparam(sc.dy), lp);
+            if (sc.dx != 0) try post(g, t.hwnd, tables.wm_mousehwheel, tables.wheelWparam(sc.dx), lp);
+        },
+        .key => |k| {
+            if (@as(u8, @bitCast(k.mods)) != 0) return error.Unsupported;
+            const hwnd = try focusTarget(g, pid);
+            if (tables.namedKey(k.key)) |vk| {
+                // The app's TranslateMessage makes the WM_CHAR of Enter,
+                // Tab, Backspace and Escape from the key-down.
+                const scan: u16 = @truncate(w.api.MapVirtualKeyW(vk.code, 0));
+                try post(g, hwnd, tables.wm_keydown, vk.code, tables.keyLparam(scan, vk.ext, false));
+                try post(g, hwnd, tables.wm_keyup, vk.code, tables.keyLparam(scan, vk.ext, true));
+                return;
+            }
+            var it: tables.Utf16Iter = .{ .s = k.key };
+            const first = it.next() orelse return error.ActionFailed;
+            const second = it.next();
+            if (second != null and !(first >= 0xD800 and first <= 0xDBFF and it.next() == null)) return error.ActionFailed;
+            try post(g, hwnd, tables.wm_char, first, 1);
+            if (second) |u| try post(g, hwnd, tables.wm_char, u, 1);
+        },
+        .text => |t| {
+            // Typed, a tab or newline moves the focus or presses the default
+            // button, which posted characters cannot follow: the caller sends
+            // those as keys.
+            if (!tables.ghostTextAllowed(t)) return error.Unsupported;
+            const hwnd = try focusTarget(g, pid);
+            var it: tables.Utf16Iter = .{ .s = t };
+            while (it.next()) |u| {
+                if (u != '\r') try post(g, hwnd, tables.wm_char, u, 1);
+            }
+        },
+    }
+}
+
+fn post(g: *const w.Ghost, hwnd: w.HWND, msg: u32, wparam: usize, lparam: isize) Error!void {
+    if (g.PostMessageW(hwnd, msg, wparam, lparam) != 0) return;
+    // Gone, or a process at a higher integrity level (UIPI).
+    return if (g.IsWindow(hwnd) == 0) error.NotFound else error.PermissionDenied;
+}
+
+/// A control to post pointer messages to.
+const GhostTarget = struct {
+    hwnd: w.HWND,
+    /// The top-left corner of its client area, in screen pixels.
+    ox: i32,
+    oy: i32,
+    dpi: tables.DpiScale,
+
+    /// Screen point (x, y) in the control's client coordinates, in its own
+    /// pixels: Windows does not rescale posted messages for a control that
+    /// is not per-monitor DPI aware, as it does the input it routes.
+    fn client(t: GhostTarget, x: i32, y: i32) [2]i32 {
+        return .{ t.dpi.apply(@as(i64, x) - t.ox), t.dpi.apply(@as(i64, y) - t.oy) };
+    }
+};
+
+/// The deepest child window under screen point (x, y) inside `pid`'s
+/// topmost window there. Refused unless real input would reach it too (it
+/// and its ancestors are enabled, and it is not a Static or group box that
+/// real clicks pass through) and it and its ancestors pass
+/// `tables.ghostAllowed`.
+fn pointTarget(g: *const w.Ghost, pid: i64, x: i32, y: i32) Error!GhostTarget {
+    const top = topWindowAt(g, pid, x, y) orelse return error.NotFound;
+    var hit = top;
+    for (0..16) |_| {
+        var pt: w.POINT = .{ .x = x, .y = y };
+        if (g.ScreenToClient(hit, &pt) == 0) return error.NotFound;
+        const child = g.RealChildWindowFromPoint(hit, pt) orelse break;
+        if (child == hit) break;
+        hit = child;
+    }
+    // Windows routes no mouse input to a disabled window (an owner behind a
+    // modal dialog among them), and classic controls do not check again.
+    var cur = hit;
+    for (0..64) |_| {
+        if (g.IsWindowEnabled(cur) == 0) return error.Unsupported;
+        if (cur == top) break;
+        cur = g.GetAncestor(cur, w.GA_PARENT) orelse break;
+    }
+    var cb: [128]u8 = undefined;
+    const style: u32 = @bitCast(w.api.GetWindowLongW(hit, w.GWL_STYLE));
+    if (tables.ghostHitPassesThrough(className(hit, &cb), style)) return error.Unsupported;
+    try checkGhostClass(g, hit, top);
+    var pt: w.POINT = .{ .x = x, .y = y };
+    if (g.ScreenToClient(hit, &pt) == 0) return error.NotFound;
+    return .{
+        .hwnd = hit,
+        .ox = @intCast(std.math.clamp(@as(i64, x) - pt.x, std.math.minInt(i32), std.math.maxInt(i32))),
+        .oy = @intCast(std.math.clamp(@as(i64, y) - pt.y, std.math.minInt(i32), std.math.maxInt(i32))),
+        .dpi = try dpiOf(g, hit),
+    };
+}
+
+/// The DPI `hwnd` draws at and its monitor's. Unsupported before Windows 10
+/// 1607, which cannot tell a window's DPI.
+fn dpiOf(g: *const w.Ghost, hwnd: w.HWND) Error!tables.DpiScale {
+    const for_window = g.GetDpiForWindow orelse return error.Unsupported;
+    const for_monitor = g.GetDpiForMonitor orelse return error.Unsupported;
+    const mon = w.api.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST) orelse return error.Unsupported;
+    const wd = for_window(hwnd);
+    var mx: u32 = 0;
+    var my: u32 = 0;
+    if (wd == 0 or for_monitor(mon, 0, &mx, &my) < 0 or mx == 0) return error.Unsupported;
+    return .{ .window = wd, .monitor = mx };
+}
+
+/// The control with the keyboard focus in `pid`'s front window, from its
+/// thread's input state. Only an active app has one: when another app is
+/// activated, Windows clears the old thread's focus (dialog boxes save and
+/// restore their own), so keys for an app in the background are refused
+/// rather than sent to its top-level window. A dialog box itself is refused
+/// too: it reads characters as mnemonics.
+fn focusTarget(g: *const w.Ghost, pid: i64) Error!w.HWND {
+    const top = (if (pid > 0) topWindowOf(g, pid, null) else frontWindow()) orelse return error.NotFound;
+    var top_pid: u32 = 0;
+    // Thread 0 would mean the foreground thread: `top` has just closed.
+    const tid = w.api.GetWindowThreadProcessId(top, &top_pid);
+    if (tid == 0 or (pid > 0 and top_pid != pid)) return error.NotFound;
+    var info: w.GUITHREADINFO = .{};
+    if (g.GetGUIThreadInfo(tid, &info) == 0) return error.Unsupported;
+    const focus = info.hwndFocus orelse return error.Unsupported;
+    var owner: u32 = 0;
+    if (w.api.GetWindowThreadProcessId(focus, &owner) == 0 or owner != top_pid) return error.NotFound;
+    var cb: [128]u8 = undefined;
+    if (!tables.ghostFocusAllowed(className(focus, &cb))) return error.Unsupported;
+    // A focus in another top-level window of the thread is still the app's.
+    const root = g.GetAncestor(focus, w.GA_ROOT) orelse top;
+    try checkGhostClass(g, focus, root);
+    return focus;
+}
+
+/// Refuses unless `hit` is a class that takes posted input and neither its
+/// nearest ancestors nor its top-level window `top` is a refused one.
+fn checkGhostClass(g: *const w.Ghost, hit: w.HWND, top: w.HWND) Error!void {
+    var bufs: [9][128]u8 = undefined;
+    var chain: [8][]const u8 = undefined;
+    var n: usize = 0;
+    const hit_class = className(hit, &bufs[8]);
+    var cur = hit;
+    while (cur != top and n < 7) {
+        cur = g.GetAncestor(cur, w.GA_PARENT) orelse break;
+        chain[n] = className(cur, &bufs[n]);
+        n += 1;
+    }
+    // Deeper than that: the top-level window is still checked.
+    if (cur != top) {
+        chain[n] = className(top, &bufs[n]);
+        n += 1;
+    }
+    if (!tables.ghostAllowed(hit_class, chain[0..n])) return error.Unsupported;
+}
+
+fn className(hwnd: w.HWND, buf: *[128]u8) []const u8 {
+    var wide: [128]u16 = undefined;
+    const n = w.api.GetClassNameW(hwnd, &wide, wide.len);
+    return if (n > 0) tables.utf16ToUtf8(buf, wide[0..@intCast(n)]) else "";
+}
+
+/// `pid`'s topmost shown window that contains screen point (x, y), or with
+/// `pid` 0 the engine's front window when it contains the point.
+fn topWindowAt(g: *const w.Ghost, pid: i64, x: i32, y: i32) ?w.HWND {
+    if (pid <= 0) {
+        const fw = frontWindow() orelse return null;
+        return if (contains(g, fw, x, y)) fw else null;
+    }
+    return topWindowOf(g, pid, .{ .x = x, .y = y });
+}
+
+fn contains(g: *const w.Ghost, hwnd: w.HWND, x: i32, y: i32) bool {
+    var r: w.RECT = .{};
+    if (g.GetWindowRect(hwnd, &r) == 0) return false;
+    return x >= r.left and x < r.right and y >= r.top and y < r.bottom;
+}
+
+/// The first shown, uncloaked, unminimized top-level window of `pid` in
+/// z-order, optionally the first one containing `at`.
+fn topWindowOf(g: *const w.Ghost, pid: i64, at: ?w.POINT) ?w.HWND {
+    if (pid <= 0 or pid > std.math.maxInt(u32)) return null;
+    const Search = struct {
+        g: *const w.Ghost,
+        pid: u32,
+        at: ?w.POINT,
+        found: ?w.HWND = null,
+
+        fn each(hwnd: w.HWND, lparam: isize) callconv(.winapi) w.BOOL {
+            const s: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            var owner: u32 = 0;
+            _ = w.api.GetWindowThreadProcessId(hwnd, &owner);
+            if (owner != s.pid or w.api.IsWindowVisible(hwnd) == 0 or w.api.IsIconic(hwnd) != 0 or cloaked(hwnd)) return 1;
+            if (s.at) |p| if (!contains(s.g, hwnd, p.x, p.y)) return 1;
+            s.found = hwnd;
+            return 0;
+        }
+    };
+    var s: Search = .{ .g = g, .pid = @intCast(pid), .at = at };
+    _ = w.api.EnumWindows(Search.each, @bitCast(@intFromPtr(&s)));
+    return s.found;
+}
+
+// Takeover: user input that is not the engine's own.
+
+var user_input: tables.UserInput = .{};
+
+fn inputState(g: *const w.Ghost) ?struct { tick: u32, x: i32, y: i32 } {
+    var li: w.LASTINPUTINFO = .{};
+    var pt: w.POINT = .{};
+    if (g.GetLastInputInfo(&li) == 0 or g.GetCursorPos(&pt) == 0) return null;
+    return .{ .tick = li.dwTime, .x = pt.x, .y = pt.y };
+}
+
+/// After each SendInput, whose events land a little later (see
+/// `tables.UserInput.own_ms`): `sent` is GetTickCount() from just before
+/// the call, `to` where the input leaves the pointer.
+fn noteOwnInput(sent: u32, to: ?[2]i32) void {
+    const g = w.ghost() orelse return;
+    const st = inputState(g) orelse return;
+    user_input.ownSent(sent, st.tick, st.x, st.y, to);
+}
+
+/// Counts user input from the session's last-input tick (GetLastInputInfo)
+/// and the pointer, leaving out the engine's own SendInput: an input whose
+/// tick is within 64 ms after the engine's last SendInput is taken as the
+/// engine's. A new tick counts as a key or button press when the pointer
+/// has not moved since the previous sample, and as a move once the pointer
+/// is 12 px from where the last counted move left it. Ghost input never
+/// changes the tick. Several presses between two samples count once.
+/// Compile-checked only.
+pub fn userInputs() ?u64 {
+    sys() catch return null;
+    const g = w.ghost() orelse return null;
+    // The same DPI awareness as `input`, so positions compare.
+    const dpi = dpiAware();
+    defer dpiRestore(dpi);
+    const st = inputState(g) orelse return null;
+    return user_input.sample(st.tick, st.x, st.y);
+}
+
+// Settle: WinEvents from the watched app.
+
+/// Out-of-context WinEvent hooks are delivered through the message queue of
+/// the thread that set them, and the engine runs on whichever thread the
+/// app calls from (possibly a GPUI thread, whose window messages must not
+/// be pumped here). So a helper thread of our own sets the hooks, pumps its
+/// queue in `GetMessageW` and counts changes into an atomic. `changes` only
+/// reads the count. Compile-checked only.
+const Watch = struct {
+    var count = std.atomic.Value(u64).init(0);
+    var want = std.atomic.Value(i64).init(0);
+    /// Published by the helper thread: the pid whose hooks are set, or
+    /// minus the pid when they could not be set (the process is gone).
+    var hooked = std.atomic.Value(i64).init(0);
+    var state = std.atomic.Value(u8).init(idle);
+    var thread_id: u32 = 0;
+    var ack: ?w.HANDLE = null;
+
+    const idle = 0;
+    const running = 1;
+    const failed = 2;
+    const wm_retarget = w.WM_APP + 0x47;
+
+    fn onEvent(_: ?w.HANDLE, event: u32, _: ?w.HWND, id_object: i32, id_child: i32, _: u32, _: u32) callconv(.winapi) void {
+        if (tables.uiChange(event, id_object, id_child)) _ = count.fetchAdd(1, .monotonic);
+    }
+
+    fn main(_: ?*anyopaque) callconv(.winapi) u32 {
+        const m = w.msgs().?; // loaded by `watch` before the thread starts
+        var msg: w.MSG = .{};
+        _ = m.PeekMessageW(&msg, null, 0, 0, w.PM_NOREMOVE); // creates the queue
+        var hooks: [2]?w.HANDLE = .{ null, null };
+        var current: i64 = 0;
+        while (true) {
+            const pid = want.load(.acquire);
+            if (pid != current) {
+                for (&hooks) |*h| if (h.*) |x| {
+                    _ = m.UnhookWinEvent(x);
+                    h.* = null;
+                };
+                current = pid;
+                if (pid > 0) {
+                    const id: u32 = @intCast(pid);
+                    hooks[0] = m.SetWinEventHook(tables.event_system_foreground, tables.event_system_dialogend, null, onEvent, id, 0, w.WINEVENT_OUTOFCONTEXT | w.WINEVENT_SKIPOWNPROCESS);
+                    hooks[1] = m.SetWinEventHook(tables.event_object_create, tables.event_object_end, null, onEvent, id, 0, w.WINEVENT_OUTOFCONTEXT | w.WINEVENT_SKIPOWNPROCESS);
+                }
+                hooked.store(if (pid > 0 and hooks[1] == null) -pid else pid, .release);
+                if (ack) |e| _ = w.SetEvent(e);
+            }
+            // Hook callbacks run inside GetMessageW.
+            if (m.GetMessageW(&msg, null, 0, 0) <= 0) break;
+            _ = m.DispatchMessageW(&msg);
+        }
+        return 0;
+    }
+};
+
+/// Starts or retargets UI change counting for `pid`. Waits up to 50 ms (in
+/// practice well under 1 ms) for the helper thread to set the hooks, so the
+/// first `changes` already counts.
+pub fn watch(pid: i64) void {
+    if (pid <= 0 or pid > std.math.maxInt(u32)) return;
+    if (Watch.state.load(.acquire) == Watch.failed) return;
+    if (Watch.want.load(.acquire) == pid and @abs(Watch.hooked.load(.acquire)) == pid) return;
+    sys() catch return;
+    const m = w.msgs() orelse {
+        Watch.state.store(Watch.failed, .release);
+        return;
+    };
+    if (Watch.ack == null) Watch.ack = w.CreateEventW(null, 0, 0, null);
+    Watch.want.store(pid, .release);
+    if (Watch.state.load(.acquire) == Watch.idle) {
+        const h = w.CreateThread(null, 64 * 1024, Watch.main, null, 0, &Watch.thread_id) orelse {
+            Watch.state.store(Watch.failed, .release);
+            return;
+        };
+        _ = w.CloseHandle(h);
+        Watch.state.store(Watch.running, .release);
+    } else {
+        // Before the thread has its queue this fails; it reads `want` after
+        // making the queue, so nothing is lost.
+        _ = m.PostThreadMessageW(Watch.thread_id, Watch.wm_retarget, 0, 0);
+    }
+    const e = Watch.ack orelse return;
+    const start = w.GetTickCount();
+    while (@abs(Watch.hooked.load(.acquire)) != pid) {
+        const spent = w.GetTickCount() -% start;
+        if (spent >= 50 or w.WaitForSingleObject(e, 50 - spent) == w.WAIT_TIMEOUT) break;
+    }
+}
+
+/// The number of UI changes seen in the watched app so far, or null when
+/// no hook could be set (the engine then polls the tree instead).
+pub fn changes() ?u64 {
+    if (Watch.state.load(.acquire) != Watch.running) return null;
+    const want = Watch.want.load(.acquire);
+    if (want <= 0 or Watch.hooked.load(.acquire) != want) return null;
+    return Watch.count.load(.monotonic);
+}
+
+/// Stops counting. The helper thread stays, idle in GetMessageW.
+pub fn unwatch() void {
+    if (Watch.state.load(.acquire) != Watch.running) return;
+    Watch.want.store(0, .release);
+    const m = w.msgs() orelse return;
+    _ = m.PostThreadMessageW(Watch.thread_id, Watch.wm_retarget, 0, 0);
+}
+
+// On-screen agent cursor.
+
+/// The agent cursor, halo, ripple and target ring (see `overlay_win32.zig`).
+/// Never blocks and never fails. Compile-checked only.
+pub fn overlay(cmd: backend.Overlay) void {
+    overlay_win32.command(cmd);
+}
+
+// OCR for windows that expose almost nothing.
+
+/// Reads `pid`'s window `window` with Windows.Media.Ocr and appends the
+/// words as text nodes (see `ocr_winrt.zig`). The window's own pixels are
+/// printed (PrintWindow), so a window in front of it (another app, Vouy's
+/// own window, a masked app) is never read. When printing fails the screen
+/// is read instead, with every window above it that overlaps it blanked
+/// first. Unsupported when no window of `pid` has that rectangle, before
+/// Windows 10, or without an OCR language. Compile-checked only.
+pub fn ocr(b: *dom.Builder, window: dom.Rect, pid: i64) Error!void {
+    try sys();
+    const g = w.ghost() orelse return error.Unsupported;
+    if (!comInit()) return error.Unsupported;
+    const dpi = dpiAware();
+    defer dpiRestore(dpi);
+    var covers: [64]dom.Rect = undefined;
+    const found = try coveringWindows(g, pid, window, &covers);
+    return ocr_winrt.recognize(b, window, found.hwnd, found.rect, covers[0..found.n], 1500);
+}
+
+/// `ocr` reads only the app's own window pixels (see above).
+pub const ocr_reads_window = true;
+
+/// The rectangles of the shown windows above `pid`'s window `window` in
+/// z-order that overlap it, of any process. The overlay's windows are left
+/// out while they are kept out of captures. Unsupported when no window of
+/// `pid` has that rectangle, or when more windows cover it than `out` holds.
+/// Also gives that window and its GetWindowRect.
+fn coveringWindows(g: *const w.Ghost, pid: i64, window: dom.Rect, out: []dom.Rect) Error!struct { n: usize, hwnd: w.HWND, rect: dom.Rect } {
+    if (pid <= 0 or pid > std.math.maxInt(u32)) return error.Unsupported;
+    const Search = struct {
+        g: *const w.Ghost,
+        pid: u32,
+        self: u32,
+        window: dom.Rect,
+        out: []dom.Rect,
+        skip_overlay: bool,
+        n: usize = 0,
+        found: ?w.HWND = null,
+        found_rect: dom.Rect = .{},
+        full: bool = false,
+
+        fn each(hwnd: w.HWND, lparam: isize) callconv(.winapi) w.BOOL {
+            const s: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (w.api.IsWindowVisible(hwnd) == 0 or w.api.IsIconic(hwnd) != 0 or cloaked(hwnd)) return 1;
+            var r: w.RECT = .{};
+            if (s.g.GetWindowRect(hwnd, &r) == 0) return 1;
+            const rect = tables.rectFromLtrb(r.left, r.top, r.right, r.bottom);
+            var owner: u32 = 0;
+            _ = w.api.GetWindowThreadProcessId(hwnd, &owner);
+            if (owner == s.pid and tables.sameWindow(rect, s.window)) {
+                s.found = hwnd;
+                s.found_rect = rect;
+                return 0;
+            }
+            if (!tables.rectsMeet(rect, s.window)) return 1;
+            if (s.skip_overlay and owner == s.self) {
+                var cb: [128]u8 = undefined;
+                if (std.mem.eql(u8, className(hwnd, &cb), overlay_win32.class)) return 1;
+            }
+            if (s.n == s.out.len) {
+                s.full = true;
+                return 0;
+            }
+            s.out[s.n] = rect;
+            s.n += 1;
+            return 1;
+        }
+    };
+    var s: Search = .{
+        .g = g,
+        .pid = @intCast(pid),
+        .self = w.GetCurrentProcessId(),
+        .window = window,
+        .out = out,
+        .skip_overlay = tables.excludesFromCapture(w.osBuild()) and !overlay_win32.capturable.load(.acquire),
+    };
+    _ = w.api.EnumWindows(Search.each, @bitCast(@intFromPtr(&s)));
+    const hwnd = s.found orelse return error.Unsupported;
+    if (s.full) return error.Unsupported;
+    return .{ .n = s.n, .hwnd = hwnd, .rect = s.found_rect };
 }
 
 // Opening apps and URLs.

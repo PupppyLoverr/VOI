@@ -34,6 +34,66 @@
 //! // character boundary), or null when it cannot be read. Used to verify
 //! // `set_value`.
 //! pub fn readValue(handle: usize, buf: []u8) ?[]const u8;
+//!
+//! // Settle: count UI change events from the OS for one app. `watch` starts
+//! // or retargets counting for `pid`; it is idempotent and never blocks long.
+//! // `changes` returns a monotonically increasing count for the watched pid
+//! // and pumps the OS event queue without blocking (at most ~2 ms); null means
+//! // there is no event source, so the engine polls the tree digest instead.
+//! pub fn watch(pid: i64) void;
+//! pub fn changes() ?u64;
+//! pub fn unwatch() void;
+//!
+//! // Takeover: a monotonically increasing count of user key presses, button
+//! // presses and pointer moves over 12 px that are not the engine's own
+//! // tagged input. Pumps without blocking; null means unknown.
+//! pub fn userInputs() ?u64;
+//!
+//! // Ghost pointer and keys: deliver to the app without moving the user's
+//! // pointer or stealing focus. error.Unsupported when this target cannot.
+//! pub fn ghostInput(ev: InputEvent, pid: i64) Error!void;
+//!
+//! // macOS: press the enabled menu item bound to a shortcut (works in the
+//! // background). Returns the item title (a slice of `title_buf`) or null
+//! // when no item matches.
+//! pub fn menuShortcut(pid: i64, key: Key, mods: Modifiers, title_buf: []u8) Error!?[]const u8;
+//! // The title `menuShortcut` would press, without pressing it, so the
+//! // engine can gate a destructive item ("Move to Trash") first. Without it
+//! // the engine gates well-known destructive combinations instead.
+//! pub fn menuShortcutFind(pid: i64, key: Key, mods: Modifiers, title_buf: []u8) Error!?[]const u8;
+//!
+//! // On-screen agent cursor, halo, target ring and callout (Linux X11 and
+//! // Windows; macOS keeps the Swift HUD). Non-blocking, never fails, copies
+//! // any strings it keeps.
+//! pub fn overlay(cmd: Overlay) void;
+//! // Takes the overlay off the screen (`on`) or puts it back, for the app's
+//! // own screenshots. Counted: as many resumes as pauses. Returns once the
+//! // overlay is gone from the screen (at most about 0.1 s).
+//! pub fn overlayPause(on: bool) void;
+//!
+//! // OCR for apps that expose nothing: append text nodes found by OS OCR
+//! // inside `window`. Nodes: role .text, source .ocr, actions.press = true,
+//! // handle 0, parent = the window node, bounds in screen pixels. Use
+//! // `ocr.zig` to turn recognized words into nodes. The engine passes a
+//! // window node's rectangle, never the whole screen.
+//! pub fn ocr(b: *dom.Builder, window: dom.Rect, pid: i64) Error!void;
+//! // Set when `ocr` reads only `pid`'s own window pixels (macOS, Linux
+//! // X11, Windows), not the screen, where another app's window (a masked
+//! // password manager) may cover it. Without it the engine OCRs only front-window snapshots,
+//! // never a window read by name that may sit behind others.
+//! pub const ocr_reads_window = true;
+//! // Why `ocr` cannot run here (a missing OCR library, no display), or
+//! // null. The engine puts it in `ocr_reason` instead of a generic text.
+//! pub fn ocrUnavailableReason() ?[]const u8;
+//!
+//! // Why `ghostInput` returns error.Unsupported on this system. The engine
+//! // puts it in the `unsupported` reply instead of a generic text.
+//! pub const ghost_input_reason: []const u8;
+//!
+//! // The front app's pid from a cheap lookup (Linux X11: the active
+//! // window's _NET_WM_PID), or null when unknown. Arming a settle wait and
+//! // aiming keys use it instead of a tree read.
+//! pub fn frontPid() ?i64;
 //! ```
 
 const std = @import("std");
@@ -119,6 +179,20 @@ pub const Probe = struct {
     /// also be set while everything is true, as a hint: macOS without Screen
     /// Recording, where some windows read nearly empty.
     reason: []const u8 = "",
+};
+
+/// A command for the on-screen agent cursor (`overlay` hook). Colours are
+/// 0xRRGGBB. Backends copy any string they keep.
+pub const Overlay = union(enum) {
+    /// Turns the overlay on or off and sets its colours.
+    config: struct { enable: bool, accent: u32, bg: u32, fg: u32, reduce_motion: bool },
+    /// Moves the agent cursor; `press` shows a click ripple; `ghost` marks
+    /// input that does not move the user's pointer.
+    point: struct { x: i32, y: i32, press: bool, ghost: bool },
+    drag: struct { x: i32, y: i32, to_x: i32, to_y: i32 },
+    /// A box around the target plus a short callout.
+    ring: struct { x: i32, y: i32, w: i32, h: i32, label: []const u8 },
+    hide,
 };
 
 pub const Platform = switch (builtin.os.tag) {

@@ -23,6 +23,8 @@ const builtin = @import("builtin");
 const backend = @import("../backend.zig");
 const dom = @import("../dom.zig");
 const tables = @import("darwin_tables.zig");
+const vision = @import("ocr_vision.zig");
+const ocr_words = @import("../ocr.zig");
 
 pub const name = "ax+cgevent";
 
@@ -117,6 +119,15 @@ const Cf = struct {
     /// Data symbols: the address of a `const CFBooleanRef`.
     kCFBooleanTrue: *const Ref,
     kCFBooleanFalse: *const Ref,
+    /// Local, no IPC: keys the menu cache on the menu bar's items.
+    CFHash: *const fn (Ref) callconv(.c) c_ulong,
+    /// The keyboard layout's `uchr` bytes.
+    CFDataGetBytePtr: ?*const fn (Ref) callconv(.c) ?[*]const u8,
+    /// Pumping AXObserver notifications on the engine's thread (`changes`).
+    CFRunLoopGetCurrent: ?*const fn () callconv(.c) ?Ref,
+    CFRunLoopAddSource: ?*const fn (Ref, Ref, Ref) callconv(.c) void,
+    CFRunLoopRemoveSource: ?*const fn (Ref, Ref, Ref) callconv(.c) void,
+    CFRunLoopRunInMode: ?*const fn (Ref, f64, Boolean) callconv(.c) i32,
 };
 
 /// libproc in libSystem.
@@ -143,7 +154,13 @@ const Ax = struct {
     AXValueGetTypeID: *const fn () callconv(.c) CFTypeID,
     AXValueGetType: *const fn (Ref) callconv(.c) u32,
     AXValueGetValue: *const fn (Ref, u32, *anyopaque) callconv(.c) Boolean,
+    /// UI change notifications for `watch`/`changes`; all optional.
+    AXObserverCreate: ?*const fn (i32, *const ObserverCallback, *?Ref) callconv(.c) AXError,
+    AXObserverAddNotification: ?*const fn (Ref, Ref, Ref, ?*anyopaque) callconv(.c) AXError,
+    AXObserverGetRunLoopSource: ?*const fn (Ref) callconv(.c) ?Ref,
 };
+
+const ObserverCallback = fn (Ref, Ref, Ref, ?*anyopaque) callconv(.c) void;
 
 /// CoreGraphics.framework.
 const Cg = struct {
@@ -174,6 +191,21 @@ const Cg = struct {
     CGPreflightScreenCaptureAccess: ?*const fn () callconv(.c) bool,
     CGEventSourceCreate: *const fn (i32) callconv(.c) ?Ref,
     CGEventSourceSetLocalEventsSuppressionInterval: ?*const fn (Ref, f64) callconv(.c) void,
+    /// Ghost input: events to one process, not the HID stream (macOS 10.11+).
+    CGEventPostToPid: ?*const fn (i32, Ref) callconv(.c) void,
+    /// Takeover: how many events of a type the HID system has seen.
+    CGEventSourceCounterForEventType: ?*const fn (i32, u32) callconv(.c) u32,
+    /// The pointer location: `CGEventGetLocation(CGEventCreate(NULL))`.
+    CGEventCreate: ?*const fn (?Ref) callconv(.c) ?Ref,
+    CGEventGetLocation: ?*const fn (Ref) callconv(.c) CGPoint,
+    CGEventGetType: ?*const fn (Ref) callconv(.c) u32,
+    /// OCR: the pixels of one window. Deprecated, and may be missing on
+    /// recent macOS; OCR then reports Unsupported.
+    CGWindowListCreateImage: ?*const fn (CGRect, u32, u32, u32) callconv(.c) ?Ref,
+    CGImageRelease: ?*const fn (?Ref) callconv(.c) void,
+    CGRectMakeWithDictionaryRepresentation: ?*const fn (Ref, *CGRect) callconv(.c) bool,
+    kCGWindowNumber: ?*const Ref,
+    kCGWindowBounds: ?*const Ref,
 };
 
 /// AX attribute and action names, created as CFStrings once.
@@ -212,9 +244,30 @@ const N = enum {
     AXShowMenu,
     AXScrollToVisible,
     AXRaise,
+    // Menu shortcuts.
+    AXMenuBar,
+    AXMenuItemCmdChar,
+    AXMenuItemCmdModifiers,
+    AXMenuItemCmdVirtualKey,
+    AXMenuItemCmdGlyph,
+    // Notifications `watch` counts, in this order, last.
+    AXValueChanged,
+    AXUIElementDestroyed,
+    AXFocusedUIElementChanged,
+    AXCreated,
+    AXWindowCreated,
+    AXTitleChanged,
+    AXMenuOpened,
+    AXSelectedChildrenChanged,
 };
 const fetch_len = @backingInt(N.AXChildren) + 1;
-const n_names = @backingInt(N.AXRaise) + 1;
+const n_names = @backingInt(N.AXSelectedChildrenChanged) + 1;
+/// Read for every menu item in one call, in this order.
+const menu_attrs = [_]N{ .AXMenuItemCmdChar, .AXMenuItemCmdModifiers, .AXMenuItemCmdVirtualKey, .AXMenuItemCmdGlyph, .AXChildren };
+/// Read for the matched item just before it is pressed.
+/// Read again before an item is chosen: its state and title change with the
+/// selection ("Undo Typing"), and an app may move its shortcut at run time.
+const press_attrs = [_]N{ .AXEnabled, .AXTitle, .AXMenuItemCmdChar, .AXMenuItemCmdModifiers, .AXMenuItemCmdVirtualKey, .AXMenuItemCmdGlyph };
 
 const Lib = struct {
     cf: Cf,
@@ -226,6 +279,12 @@ const Lib = struct {
     /// CFArray of the first `fetch_len` names, and the same without AXChildren.
     fetch: Ref,
     fetch_lite: Ref,
+    /// CFArrays of `menu_attrs` and `press_attrs`.
+    menu_fetch: Ref,
+    press_fetch: Ref,
+    /// A private run loop mode for the AXObserver source, so pumping it runs
+    /// no other source of the calling thread (a GUI main loop).
+    observe_mode: Ref,
     system: Ref,
     /// Source of every posted event, so they carry `input_tag`.
     source: ?Ref,
@@ -277,6 +336,13 @@ fn load() ?Lib {
     // No callbacks: the names live for the whole process and are not retained.
     l.fetch = l.cf.CFArrayCreate(null, @ptrCast(&l.names), fetch_len, null) orelse return null;
     l.fetch_lite = l.cf.CFArrayCreate(null, @ptrCast(&l.names), fetch_len - 1, null) orelse return null;
+    var menu_names: [menu_attrs.len]Ref = undefined;
+    for (menu_attrs, &menu_names) |a, *slot| slot.* = l.names[@backingInt(a)];
+    l.menu_fetch = l.cf.CFArrayCreate(null, @ptrCast(&menu_names), menu_names.len, null) orelse return null;
+    var press_names: [press_attrs.len]Ref = undefined;
+    for (press_attrs, &press_names) |a, *slot| slot.* = l.names[@backingInt(a)];
+    l.press_fetch = l.cf.CFArrayCreate(null, @ptrCast(&press_names), press_names.len, null) orelse return null;
+    l.observe_mode = l.cf.CFStringCreateWithCString(null, "VouyGlideObserve", kCFStringEncodingUTF8) orelse return null;
     l.system = l.ax.AXUIElementCreateSystemWide() orelse return null;
     // On the system-wide element the timeout applies to every element this process reads.
     _ = l.ax.AXUIElementSetMessagingTimeout(l.system, timeout_read);
@@ -1025,6 +1091,10 @@ pub fn releaseHandle(handle: usize) void {
 pub fn input(ev: backend.InputEvent) Error!void {
     const l = try lib();
     if (!canPost(l)) return error.PermissionDenied;
+    return inputWith(l, ev);
+}
+
+fn inputWith(l: *const Lib, ev: backend.InputEvent) Error!void {
     switch (ev) {
         .move => |m| try mouse(l, kCGEventMouseMoved, m.x, m.y, kCGMouseButtonLeft, 0),
         .click => |c| {
@@ -1061,9 +1131,15 @@ pub fn input(ev: backend.InputEvent) Error!void {
     }
 }
 
-/// Tags an event as Vouy's and posts it to the HID tap.
+/// Tags an event as Vouy's and posts it to the HID tap, or only to the
+/// process `ghost_pid` during `ghostInput`.
 fn postTagged(l: *const Lib, e: Ref) void {
     l.cg.CGEventSetIntegerValueField(e, kCGEventSourceUserData, input_tag);
+    if (ghost_pid > 0) {
+        if (l.cg.CGEventPostToPid) |f| f(ghost_pid, e);
+        return;
+    }
+    noteOwn(l, e);
     l.cg.CGEventPost(kCGHIDEventTap, e);
 }
 
@@ -1105,7 +1181,7 @@ fn scroll(l: *const Lib, x: i32, y: i32, dx: i32, dy: i32) Error!void {
 /// held so far), then the key, then the modifiers come up in reverse. Apps
 /// that watch modifier keys (Cmd+Tab) and apps that read flags both see it.
 fn keyCombo(l: *const Lib, key_name: []const u8, mods: backend.Modifiers) Error!void {
-    const k = tables.keyFor(key_name) orelse {
+    const ansi_k = tables.keyFor(key_name) orelse {
         // One character outside the ANSI layout ("é", "€") is typed instead,
         // but not under Command, Control or Option: that is a shortcut, and
         // typing the bare character would insert it.
@@ -1114,16 +1190,36 @@ fn keyCombo(l: *const Lib, key_name: []const u8, mods: backend.Modifiers) Error!
         if (len == key_name.len) return typeText(l, key_name);
         return error.ActionFailed;
     };
-    // A character key under Command, Control or Option is a shortcut, and
-    // apps read it through the active layout: the ANSI key code of "a" is
-    // Cmd+Q on AZERTY. Refuse where the layout may move the key. Checked on
-    // the resolved key code, so no spelling of a key name gets past it.
-    if (mods.super or mods.ctrl or mods.alt) if (tables.shortcutChar(key_name, k)) |c| {
+    // A character key is read through the active layout: the ANSI key code
+    // of "a" is Cmd+Q on AZERTY. The layout's own tables give the right key;
+    // without them, refuse a shortcut where the layout may move the key and
+    // type a plain character as text. Checked on the resolved key code, so
+    // no spelling of a key name gets past it.
+    var k = ansi_k;
+    var option = false;
+    const shortcut = mods.super or mods.ctrl or mods.alt;
+    if (tables.shortcutChar(key_name, ansi_k)) |c0| {
+        const c = if (!shortcut and mods.shift and std.ascii.isLower(c0)) std.ascii.toUpper(c0) else c0;
         var id_buf: [128]u8 = undefined;
-        if (!tables.shortcutSafe(layoutId(l, &id_buf), c)) return error.Unsupported;
-    };
+        const id = layoutId(l, &id_buf);
+        if (layoutTable(l, id)) |t| {
+            if (shortcut) {
+                const s = tables.shortcutSlot(t, c) orelse return error.Unsupported;
+                k = .{ .code = s.code, .shift = s.shift };
+            } else {
+                const s = t.text[c];
+                if (!s.ok) return typeText(l, &[_]u8{c});
+                k = .{ .code = s.code, .shift = s.shift };
+                option = s.option;
+            }
+        } else if (!tables.shortcutSafe(id, c)) {
+            if (shortcut) return error.Unsupported;
+            return typeText(l, &[_]u8{c});
+        }
+    }
     var m = mods;
     if (k.shift) m.shift = true;
+    if (option) m.alt = true;
     var held: [4]tables.ModKey = undefined;
     const n = tables.modKeys(m, &held);
     var flags: u64 = 0;
@@ -1263,11 +1359,816 @@ fn runOpen(app: bool, arg: []const u8) Error!void {
     }
 }
 
+// ---- Keyboard layout ----
+
+/// HIToolbox Text Input Sources. On recent macOS these calls must run on the
+/// main thread.
+const Tis = struct {
+    TISCopyCurrentKeyboardLayoutInputSource: *const fn () callconv(.c) ?Ref,
+    TISCopyCurrentASCIICapableKeyboardLayoutInputSource: ?*const fn () callconv(.c) ?Ref,
+    TISGetInputSourceProperty: *const fn (Ref, Ref) callconv(.c) ?Ref,
+    kTISPropertyUnicodeKeyLayoutData: *const Ref,
+    LMGetKbdType: ?*const fn () callconv(.c) u8,
+};
+
+/// CoreServices (CarbonCore). Pure translation over the layout bytes; any
+/// thread may call it.
+const Uc = struct {
+    UCKeyTranslate: *const fn (*const anyopaque, u16, u16, u32, u32, u32, *u32, c_ulong, *c_ulong, [*]u16) callconv(.c) i32,
+};
+
+/// libdispatch and pthread in libSystem: the hop to the main queue.
+const Dispatch = struct {
+    dispatch_async_f: *const fn (*anyopaque, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) callconv(.c) void,
+    dispatch_semaphore_create: *const fn (isize) callconv(.c) ?*anyopaque,
+    dispatch_semaphore_wait: *const fn (*anyopaque, u64) callconv(.c) isize,
+    dispatch_semaphore_signal: *const fn (*anyopaque) callconv(.c) isize,
+    dispatch_time: *const fn (u64, i64) callconv(.c) u64,
+    pthread_main_np: *const fn () callconv(.c) c_int,
+    /// A data symbol: the main queue object itself.
+    _dispatch_main_q: *anyopaque,
+};
+
+/// How long a layout read waits for the main thread. A busy or blocked main
+/// thread costs this once per layout change; the shortcut is then refused
+/// as before, never deadlocked.
+const main_wait_ns: i64 = 250 * std.time.ns_per_ms;
+
+const Kb = struct { tis: Tis, uc: Uc, dsp: Dispatch, sem: *anyopaque };
+var kb_state: union(enum) { unloaded, failed, ready: Kb } = .unloaded;
+/// The tables of the layout `kb_id` names.
+var kb_table: tables.Layout = .{};
+var kb_id: [128]u8 = undefined;
+var kb_id_len: usize = 0;
+var kb_built = false;
+/// Set by the main thread: a retained CFData of the layout's `uchr`, and
+/// the keyboard type.
+var kb_data: std.atomic.Value(?*anyopaque) = .init(null);
+var kb_type: std.atomic.Value(u32) = .init(0);
+/// A fetch is queued on the main thread and has not run yet.
+var kb_pending: std.atomic.Value(bool) = .init(false);
+
+fn kbLib() ?*const Kb {
+    switch (kb_state) {
+        .ready => |*k| return k,
+        .failed => return null,
+        .unloaded => {
+            kb_state = if (kbLoad()) |k| .{ .ready = k } else .failed;
+            return kbLib();
+        },
+    }
+}
+
+fn kbLoad() ?Kb {
+    const fw = "/System/Library/Frameworks/";
+    var k: Kb = undefined;
+    k.tis = resolve(Tis, fw ++ "Carbon.framework/Frameworks/HIToolbox.framework/HIToolbox") orelse return null;
+    k.uc = resolve(Uc, fw ++ "CoreServices.framework/CoreServices") orelse
+        resolve(Uc, fw ++ "CoreServices.framework/Frameworks/CarbonCore.framework/CarbonCore") orelse return null;
+    k.dsp = resolve(Dispatch, "/usr/lib/libSystem.B.dylib") orelse return null;
+    k.sem = k.dsp.dispatch_semaphore_create(0) orelse return null;
+    return k;
+}
+
+/// Runs on the main thread: copies the current layout's `uchr` data into
+/// `kb_data`. `ctx` is non-null when a waiting caller is to be signalled.
+fn kbFetch(ctx: ?*anyopaque) callconv(.c) void {
+    const k = switch (kb_state) {
+        .ready => |*x| x,
+        else => return,
+    };
+    // Signal before clearing `kb_pending`: a caller that then sees no fetch
+    // pending drains this signal before it queues its own.
+    defer {
+        if (ctx != null) _ = k.dsp.dispatch_semaphore_signal(k.sem);
+        kb_pending.store(false, .release);
+    }
+    const l = switch (state) {
+        .ready => |*x| x,
+        else => return,
+    };
+    var data = layoutData(l, k, k.tis.TISCopyCurrentKeyboardLayoutInputSource);
+    // Input methods (Japanese, Chinese) have no layout data of their own.
+    if (data == null) if (k.tis.TISCopyCurrentASCIICapableKeyboardLayoutInputSource) |f| {
+        data = layoutData(l, k, f);
+    };
+    if (k.tis.LMGetKbdType) |f| kb_type.store(f(), .release);
+    if (kb_data.swap(data, .acq_rel)) |old| l.release(old);
+}
+
+fn layoutData(l: *const Lib, k: *const Kb, copySource: *const fn () callconv(.c) ?Ref) ?Ref {
+    const src = copySource() orelse return null;
+    defer l.release(src);
+    const data = k.tis.TISGetInputSourceProperty(src, k.tis.kTISPropertyUnicodeKeyLayoutData.*) orelse return null;
+    return l.cf.CFRetain(data);
+}
+
+/// The active layout's tables, built once per layout id `id` (read from the
+/// preferences, which any thread may do). Null when Text Input Sources
+/// cannot be read: the frameworks are missing or the main thread did not
+/// answer in time.
+fn layoutTable(l: *const Lib, id: ?[]const u8) ?*const tables.Layout {
+    const want = id orelse "";
+    if (kb_built and std.mem.eql(u8, kb_id[0..kb_id_len], want)) return &kb_table;
+    if (want.len > kb_id.len) return null;
+    const k = kbLib() orelse return null;
+    const bytesOf = l.cf.CFDataGetBytePtr orelse return null;
+    if (k.dsp.pthread_main_np() != 0) {
+        kbFetch(null);
+    } else {
+        // An earlier fetch is still queued: the main thread is busy or runs
+        // no dispatch queue (a command-line host). Refuse now instead of
+        // waiting again on every key.
+        if (kb_pending.swap(true, .acq_rel)) return null;
+        // Drop what an earlier fetch that timed out left behind, so this
+        // wait reads only the answer it asked for.
+        while (k.dsp.dispatch_semaphore_wait(k.sem, 0) == 0) {}
+        if (kb_data.swap(null, .acq_rel)) |old| l.release(old);
+        k.dsp.dispatch_async_f(k.dsp._dispatch_main_q, k.sem, kbFetch);
+        _ = k.dsp.dispatch_semaphore_wait(k.sem, k.dsp.dispatch_time(0, main_wait_ns));
+    }
+    const data = kb_data.swap(null, .acq_rel) orelse return null;
+    defer l.release(data);
+    const bytes = bytesOf(data) orelse return null;
+    const tr: Translator = .{ .uc = &k.uc, .layout = bytes, .kbd = kb_type.load(.acquire) };
+    kb_table = tables.buildLayout(tr, Translator.translate);
+    @memcpy(kb_id[0..want.len], want);
+    kb_id_len = want.len;
+    kb_built = true;
+    return &kb_table;
+}
+
+const Translator = struct {
+    uc: *const Uc,
+    layout: [*]const u8,
+    kbd: u32,
+
+    /// The one character `code` types in modifier state `mods`, or null for
+    /// none, more than one, or a dead key (it would start a composition).
+    fn translate(t: Translator, code: u16, mods: u32) ?u21 {
+        const key_down: u16 = 0;
+        var dead: u32 = 0;
+        var len: c_ulong = 0;
+        var out: [4]u16 = undefined;
+        if (t.uc.UCKeyTranslate(t.layout, code, key_down, mods, t.kbd, 0, &dead, out.len, &len, &out) != 0) return null;
+        if (dead != 0 or len != 1 or (out[0] >= 0xD800 and out[0] < 0xE000)) return null;
+        return out[0];
+    }
+};
+
+// ---- Menu shortcuts ----
+
+/// Menu items read per walk, menu levels below the bar, shortcuts kept.
+const max_menu_items = 600;
+const max_menu_depth = 3;
+const max_shortcuts = 256;
+/// A walk stops after this long and keeps what it found.
+const menu_walk_ns: u64 = 400 * std.time.ns_per_ms;
+/// A shortcut missing from the cache re-reads the menus at most this often,
+/// for items added since (a recent file, a plug-in's menu).
+const menu_miss_ns: u64 = 10 * std.time.ns_per_s;
+
+const MenuEntry = struct { el: Ref, key: tables.MenuKey };
+/// The shortcuts of one app's menus, with retained items.
+var menu_pid: i32 = 0;
+var menu_stamp: u64 = 0;
+var menu_built_ns: u64 = 0;
+var menu_len: usize = 0;
+var menu_items: [max_shortcuts]MenuEntry = undefined;
+
+/// The answer of the last `menuShortcutFind`: the app and shortcut it was
+/// asked for, the item it returned (retained; null when it found none) and
+/// that item's title. `menuShortcut` for the same request presses that item
+/// only, and only while it is enabled, has the shortcut and shows that
+/// title: the engine gated that title, so nothing else may be pressed.
+var menu_asked = false;
+var menu_asked_pid: i32 = 0;
+var menu_asked_want: tables.MenuKey = .{};
+var menu_found: ?Ref = null;
+var menu_found_title: [256]u8 = undefined;
+var menu_found_len: usize = 0;
+
+fn menuForget(l: *const Lib) void {
+    if (menu_found) |r| l.release(r);
+    menu_asked = false;
+    menu_found = null;
+    menu_found_len = 0;
+}
+
+/// Presses the enabled menu item bound to `key` + `mods` in the app `pid`
+/// (the focused app when 0) with AXPress, which works while the app is in
+/// the background and does not depend on the keyboard layout. Returns the
+/// item's title, or null when no item was pressed. After a
+/// `menuShortcutFind` for the same app and shortcut, only the item it found
+/// is pressed (null when it found none, or when that item has since been
+/// disabled, retitled, rebound or removed); without one, the first enabled
+/// item with the shortcut, as AppKit would.
+pub fn menuShortcut(pid: i64, key_name: backend.Key, mods: backend.Modifiers, title_buf: []u8) Error!?[]const u8 {
+    return menuItem(try lib(), pid, key_name, mods, title_buf, true);
+}
+
+/// The title of the item `menuShortcut` would press, without pressing it, so
+/// the engine can gate the title before anything happens.
+pub fn menuShortcutFind(pid: i64, key_name: backend.Key, mods: backend.Modifiers, title_buf: []u8) Error!?[]const u8 {
+    return menuItem(try lib(), pid, key_name, mods, title_buf, false);
+}
+
+fn menuItem(l: *const Lib, pid: i64, key_name: backend.Key, mods: backend.Modifiers, title_buf: []u8, do_press: bool) Error!?[]const u8 {
+    // A press uses up the find before it; a find replaces it.
+    const asked = do_press and menu_asked;
+    const asked_pid = menu_asked_pid;
+    const asked_want = menu_asked_want;
+    const found = menu_found;
+    const found_title = menu_found_title[0..menu_found_len];
+    menu_found = null;
+    defer if (found) |f| l.release(f);
+    menuForget(l);
+    if (l.ax.AXIsProcessTrusted() == 0) return error.PermissionDenied;
+    const want = tables.menuWant(key_name, mods) orelse return null;
+    const p = try targetPid(l, pid);
+    if (asked) {
+        if (asked_pid != p or !std.meta.eql(asked_want, want)) return null;
+        return menuPressFound(l, found orelse return null, want, found_title, title_buf);
+    }
+    if (!do_press) {
+        menu_asked = true;
+        menu_asked_pid = p;
+        menu_asked_want = want;
+    }
+    const app = l.ax.AXUIElementCreateApplication(p) orelse return error.NotFound;
+    defer l.release(app);
+    _ = l.ax.AXUIElementSetMessagingTimeout(app, timeout_read);
+    const stamp = menuStamp(l, app) orelse return null;
+    var fresh = false;
+    if (menu_pid != p or menu_stamp != stamp) {
+        menuRebuild(l, app, p, stamp);
+        fresh = true;
+    }
+    // Titles are read at one length, so the press compares like with like.
+    var tbuf: [menu_found_title.len]u8 = undefined;
+    var round: u8 = 0;
+    outer: while (round < 2) : (round += 1) {
+        var matched = false;
+        for (menu_items[0..menu_len]) |e| {
+            if (!tables.menuMatch(e.key, want)) continue;
+            matched = true;
+            switch (try menuTry(l, e.el, want, &tbuf)) {
+                .done => |t| {
+                    if (!do_press) {
+                        menu_found = l.cf.CFRetain(e.el);
+                        menu_found_len = t.len;
+                        @memcpy(menu_found_title[0..t.len], t);
+                        return copyTitle(t, title_buf);
+                    }
+                    if (try menuPress(l, e.el)) return copyTitle(t, title_buf);
+                    if (fresh) return null;
+                    menuRebuild(l, app, p, stamp);
+                    fresh = true;
+                    continue :outer;
+                },
+                // AppKit takes the first enabled item with the key.
+                .disabled => {},
+                // An earlier item AppKit may take cannot be read (the app is
+                // busy): never pass it for a later one. The caller decides.
+                .unreadable => return null,
+                .stale => {
+                    if (fresh) return null;
+                    menuRebuild(l, app, p, stamp);
+                    fresh = true;
+                    continue :outer;
+                },
+            }
+        }
+        if (matched or fresh or nowNs() -% menu_built_ns < menu_miss_ns) return null;
+        menuRebuild(l, app, p, stamp);
+        fresh = true;
+    }
+    return null;
+}
+
+/// Presses `el`, the item the last find returned, when it still is what the
+/// engine gated: enabled, bound to `want` and titled `gated`.
+fn menuPressFound(l: *const Lib, el: Ref, want: tables.MenuKey, gated: []const u8, title_buf: []u8) Error!?[]const u8 {
+    var buf: [menu_found_title.len]u8 = undefined;
+    switch (try menuTry(l, el, want, &buf)) {
+        .done => |t| {
+            if (!std.mem.eql(u8, t, gated)) return null;
+            if (!try menuPress(l, el)) return null;
+            return copyTitle(t, title_buf);
+        },
+        .disabled, .unreadable, .stale => return null,
+    }
+}
+
+/// `t` copied into `buf`, cut on a character boundary.
+fn copyTitle(t: []const u8, buf: []u8) []const u8 {
+    const cut = dom.truncateUtf8(t, buf.len);
+    @memcpy(buf[0..cut.len], cut);
+    return buf[0..cut.len];
+}
+
+/// AXPress on a menu item; false when the item is gone.
+fn menuPress(l: *const Lib, el: Ref) Error!bool {
+    _ = l.ax.AXUIElementSetMessagingTimeout(el, timeout_act);
+    const e = l.ax.AXUIElementPerformAction(el, l.nm(.AXPress));
+    if (e == kAXErrorInvalidUIElement) return false;
+    try actResult(e);
+    return true;
+}
+
+/// `pid`, or the focused app's pid when `pid` is 0 or out of range.
+fn targetPid(l: *const Lib, pid: i64) Error!i32 {
+    if (pid > 0 and pid <= std.math.maxInt(i32)) return @intCast(pid);
+    const app = copyElement(l, l.system, .AXFocusedApplication) orelse return error.NotFound;
+    defer l.release(app);
+    var p: i32 = 0;
+    if (l.ax.AXUIElementGetPid(app, &p) != 0 or p <= 0) return error.NotFound;
+    return p;
+}
+
+const MenuOutcome = union(enum) { done: []const u8, disabled, stale, unreadable };
+
+/// Re-reads the item's enabled state, title and key equivalent. `stale`
+/// when the element is gone or no longer has the shortcut `want` (the app
+/// moved it since the walk), `unreadable` when the read failed (a busy app).
+fn menuTry(l: *const Lib, el: Ref, want: tables.MenuKey, title_buf: []u8) Error!MenuOutcome {
+    var out: ?Ref = null;
+    const err = l.ax.AXUIElementCopyMultipleAttributeValues(el, l.press_fetch, 0, &out);
+    if (err == kAXErrorInvalidUIElement) return .stale;
+    if (err == kAXErrorAPIDisabled) return error.PermissionDenied;
+    if (err != 0) return .unreadable;
+    const vals = out orelse return .stale;
+    defer l.release(vals);
+    var cbuf: [16]u8 = undefined;
+    const now_key = tables.menuItemKey(
+        rawText(l, batchAt(l, vals, 2), &cbuf),
+        small(u16, number(l, batchAt(l, vals, 4))),
+        small(u32, number(l, batchAt(l, vals, 5))),
+        small(u8, number(l, batchAt(l, vals, 3))) orelse 0,
+    );
+    if (now_key == null or !tables.menuMatch(now_key.?, want)) return .stale;
+    if ((flag(l, batchAt(l, vals, 0)) orelse false) == false) return .disabled;
+    return .{ .done = text(l, batchAt(l, vals, 1), title_buf) };
+}
+
+/// Item `i` of a CopyMultipleAttributeValues result; null when missing or
+/// when the attribute failed (an AXValue of the error type).
+fn batchAt(l: *const Lib, arr: Ref, i: CFIndex) ?Ref {
+    if (i >= l.cf.CFArrayGetCount(arr)) return null;
+    const v = l.cf.CFArrayGetValueAtIndex(arr, i) orelse return null;
+    if (l.is(v, l.t_value) and l.ax.AXValueGetType(v) == kAXValueAXErrorType) return null;
+    return v;
+}
+
+/// A cheap key for an app's menus: the menu bar's items, by count and
+/// CFHash (computed locally). Two reads. Null when there is no menu bar.
+fn menuStamp(l: *const Lib, app: Ref) ?u64 {
+    const bar = copyElement(l, app, .AXMenuBar) orelse return null;
+    defer l.release(bar);
+    const kids = copy(l, bar, .AXChildren) orelse return null;
+    defer l.release(kids);
+    if (!l.is(kids, l.t_array)) return null;
+    const n = l.cf.CFArrayGetCount(kids);
+    var h = std.hash.Wyhash.init(@bitCast(@as(i64, n)));
+    var i: CFIndex = 0;
+    while (i < n) : (i += 1) {
+        const c = l.cf.CFArrayGetValueAtIndex(kids, i) orelse continue;
+        const v: u64 = l.cf.CFHash(c);
+        h.update(std.mem.asBytes(&v));
+    }
+    return h.final() | 1;
+}
+
+fn menuClear(l: *const Lib) void {
+    for (menu_items[0..menu_len]) |e| l.release(e.el);
+    menu_len = 0;
+    menu_pid = 0;
+    menu_stamp = 0;
+}
+
+/// Reads every shortcut in the app's menus into the cache.
+fn menuRebuild(l: *const Lib, app: Ref, pid: i32, stamp: u64) void {
+    menuClear(l);
+    menu_pid = pid;
+    menu_stamp = stamp;
+    menu_built_ns = nowNs();
+    const bar = copyElement(l, app, .AXMenuBar) orelse return;
+    defer l.release(bar);
+    const tops = copy(l, bar, .AXChildren) orelse return;
+    defer l.release(tops);
+    if (!l.is(tops, l.t_array)) return;
+    var w: MenuWalk = .{ .l = l, .deadline = nowNs() +| menu_walk_ns };
+    const n = l.cf.CFArrayGetCount(tops);
+    // Index 0 is the Apple menu (Log Out, Lock Screen): never pressed from
+    // here. Index 1 is the app menu, whose submenu (Services) is long and
+    // never what a shortcut means, so it is read one level deep.
+    var i: CFIndex = 1;
+    while (i < n) : (i += 1) {
+        const top = elementOf(l, l.cf.CFArrayGetValueAtIndex(tops, i)) orelse continue;
+        const menus = copy(l, top, .AXChildren) orelse continue;
+        defer l.release(menus);
+        w.menus(menus, 1, i != 1) catch return;
+    }
+}
+
+const MenuWalk = struct {
+    l: *const Lib,
+    deadline: u64,
+    visits: usize = 0,
+
+    /// Walks the AXMenu elements in `list` at menu level `depth`.
+    fn menus(w: *MenuWalk, list: Ref, depth: u8, descend: bool) error{Stop}!void {
+        const l = w.l;
+        if (!l.is(list, l.t_array)) return;
+        const n = l.cf.CFArrayGetCount(list);
+        var i: CFIndex = 0;
+        while (i < n) : (i += 1) {
+            const menu = elementOf(l, l.cf.CFArrayGetValueAtIndex(list, i)) orelse continue;
+            const list_items = copy(l, menu, .AXChildren) orelse continue;
+            defer l.release(list_items);
+            try w.items(list_items, depth, descend);
+        }
+    }
+
+    /// One batch read per item: its key equivalent and its submenu.
+    fn items(w: *MenuWalk, list: Ref, depth: u8, descend: bool) error{Stop}!void {
+        const l = w.l;
+        if (!l.is(list, l.t_array)) return;
+        const n = l.cf.CFArrayGetCount(list);
+        var i: CFIndex = 0;
+        while (i < n) : (i += 1) {
+            w.visits += 1;
+            if (w.visits > max_menu_items or nowNs() > w.deadline) return error.Stop;
+            const item = elementOf(l, l.cf.CFArrayGetValueAtIndex(list, i)) orelse continue;
+            var out: ?Ref = null;
+            if (l.ax.AXUIElementCopyMultipleAttributeValues(item, l.menu_fetch, 0, &out) != 0) continue;
+            const vals = out orelse continue;
+            defer l.release(vals);
+            var cbuf: [16]u8 = undefined;
+            const ch = rawText(l, batchAt(l, vals, 0), &cbuf);
+            const mods = small(u8, number(l, batchAt(l, vals, 1))) orelse 0;
+            const vkey = small(u16, number(l, batchAt(l, vals, 2)));
+            const glyph = small(u32, number(l, batchAt(l, vals, 3)));
+            if (tables.menuItemKey(ch, vkey, glyph, mods)) |k| if (menu_len < max_shortcuts) {
+                menu_items[menu_len] = .{ .el = l.cf.CFRetain(item), .key = k };
+                menu_len += 1;
+            };
+            if (descend and depth < max_menu_depth) if (batchAt(l, vals, 4)) |kids| {
+                try w.menus(kids, depth + 1, true);
+            };
+        }
+    }
+};
+
+/// A CFString as UTF-8 without trimming (a menu key can be a space).
+fn rawText(l: *const Lib, r: ?Ref, buf: []u8) []const u8 {
+    const s = r orelse return "";
+    if (!l.is(s, l.t_string)) return "";
+    var used: CFIndex = 0;
+    const range: CFRange = .{ .location = 0, .length = @min(l.cf.CFStringGetLength(s), 4) };
+    _ = l.cf.CFStringGetBytes(s, range, kCFStringEncodingUTF8, 0, 0, buf.ptr, @intCast(buf.len), &used);
+    return buf[0..@intCast(used)];
+}
+
+/// A non-negative whole number that fits `T`, else null.
+fn small(comptime T: type, v: ?f64) ?T {
+    const d = v orelse return null;
+    if (!(d >= 0 and d <= std.math.maxInt(T)) or d != @trunc(d)) return null;
+    return @intFromFloat(d);
+}
+
+// ---- Ghost input ----
+
+/// While set, `postTagged` sends events to this process only.
+var ghost_pid: i32 = 0;
+
+/// Posts `ev` to the process `pid` only (`CGEventPostToPid`): the user's
+/// pointer does not move and focus does not change. Keys and text reach the
+/// app's key window. Whether a background app acts on a posted click
+/// depends on the app; this is compile-checked only, not yet run on a Mac.
+pub fn ghostInput(ev: backend.InputEvent, pid: i64) Error!void {
+    return ghostWith(try lib(), ev, pid);
+}
+
+fn ghostWith(l: *const Lib, ev: backend.InputEvent, pid: i64) Error!void {
+    if (l.cg.CGEventPostToPid == null) return error.Unsupported;
+    if (pid <= 0 or pid > std.math.maxInt(i32)) return error.NotFound;
+    if (!canPost(l)) return error.PermissionDenied;
+    ghost_pid = @intCast(pid);
+    defer ghost_pid = 0;
+    return inputWith(l, ev);
+}
+
+// ---- Takeover ----
+
+const kCGEventKeyDown: u32 = 10;
+/// Presses `userInputs` counts.
+const press_types = [_]u32{ kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown };
+/// A pointer move counts as the user's when it is longer than this.
+const user_move_pt: f64 = 12;
+
+/// Presses Vouy posted to the HID stream, and where it last put the pointer.
+var own_presses: u64 = 0;
+var own_x: f64 = -1e9;
+var own_y: f64 = -1e9;
+
+fn noteOwn(l: *const Lib, e: Ref) void {
+    const t = (l.cg.CGEventGetType orelse return)(e);
+    for (press_types) |p| if (t == p) {
+        own_presses +%= 1;
+    };
+    switch (t) {
+        1...7, 22, 25...27 => if (l.cg.CGEventGetLocation) |f| {
+            const p = f(e);
+            own_x = p.x;
+            own_y = p.y;
+        },
+        else => {},
+    }
+}
+
+var user_started = false;
+var user_raw: u64 = 0;
+var user_own: u64 = 0;
+var user_count: u64 = 0;
+var user_x: f64 = 0;
+var user_y: f64 = 0;
+/// Vouy's own presses the HID counter has not shown yet, and when the last
+/// was posted.
+var user_pending: u64 = 0;
+var user_pending_ns: u64 = 0;
+
+/// User input that Vouy did not post: key and button presses from the HID
+/// system's event counters, less Vouy's own presses (carried until the
+/// counter shows them, at most a second: posting is asynchronous), plus
+/// pointer moves over 12 points that did not end within 12 points of where
+/// Vouy put the pointer. Whether the counters include posted events is
+/// unverified; if they leave them out, a user press made while Vouy posts
+/// may be missed. The count only grows. Null when CoreGraphics lacks the
+/// counters.
+pub fn userInputs() ?u64 {
+    return userInputsWith(lib() catch return null);
+}
+
+fn userInputsWith(l: *const Lib) ?u64 {
+    const counter = l.cg.CGEventSourceCounterForEventType orelse return null;
+    var raw: u64 = 0;
+    for (press_types) |t| raw += counter(kCGEventSourceStateHIDSystemState, t);
+    const pos = pointerAt(l);
+    if (!user_started) {
+        user_started = true;
+        user_raw = raw;
+        user_own = own_presses;
+        user_pending = 0;
+        if (pos) |p| {
+            user_x = p.x;
+            user_y = p.y;
+        }
+        return user_count;
+    }
+    const posted = own_presses -% user_own;
+    if (posted > 0) {
+        user_pending +|= posted;
+        user_pending_ns = nowNs();
+    }
+    const seen = raw -| user_raw;
+    const mine = @min(seen, user_pending);
+    user_pending -= mine;
+    user_count += seen - mine;
+    // A posted press shows in the counter within moments, or never (if the
+    // counter leaves posted events out): forget the rest after a second.
+    // Matched first, so a late sample still matches.
+    if (user_pending > 0 and nowNs() -% user_pending_ns > std.time.ns_per_s) user_pending = 0;
+    user_raw = raw;
+    user_own = own_presses;
+    if (pos) |p| {
+        // Near where Vouy put the pointer: its own move, also when the last
+        // sample was taken before the window server applied it.
+        const ours = !tables.movedFar(own_x, own_y, p.x, p.y, user_move_pt);
+        if (!ours and tables.movedFar(user_x, user_y, p.x, p.y, user_move_pt)) user_count += 1;
+        user_x = p.x;
+        user_y = p.y;
+    }
+    return user_count;
+}
+
+fn pointerAt(l: *const Lib) ?CGPoint {
+    const create = l.cg.CGEventCreate orelse return null;
+    const loc = l.cg.CGEventGetLocation orelse return null;
+    const e = create(null) orelse return null;
+    defer l.release(e);
+    return loc(e);
+}
+
+// ---- Settle: UI change notifications ----
+
+/// The AXObserver of the watched app. Its run loop source sits in a private
+/// mode (`observe_mode`) on the run loop of the thread that last pumped it.
+var obs_pid: i32 = 0;
+var obs_ref: ?Ref = null;
+var obs_app: ?Ref = null;
+/// Borrowed from the observer.
+var obs_source: ?Ref = null;
+/// Retained.
+var obs_loop: ?Ref = null;
+var obs_count: u64 = 0;
+
+fn onChange(_: Ref, _: Ref, _: Ref, _: ?*anyopaque) callconv(.c) void {
+    obs_count +%= 1;
+}
+
+/// Starts counting UI changes of the app `pid`: values, titles, focus,
+/// selection, created and destroyed elements, new windows, opened menus.
+/// Idempotent; does nothing when AXObserver is missing.
+pub fn watch(pid: i64) void {
+    watchWith(lib() catch return, pid);
+}
+
+fn watchWith(l: *const Lib, pid: i64) void {
+    if (pid <= 0 or pid > std.math.maxInt(i32)) return unwatchWith(l);
+    const p: i32 = @intCast(pid);
+    if (obs_ref != null and obs_pid == p) {
+        _ = attachHere(l);
+        return;
+    }
+    unwatchWith(l);
+    const create = l.ax.AXObserverCreate orelse return;
+    const add = l.ax.AXObserverAddNotification orelse return;
+    const sourceOf = l.ax.AXObserverGetRunLoopSource orelse return;
+    if (l.cf.CFRunLoopGetCurrent == null or l.cf.CFRunLoopAddSource == null or
+        l.cf.CFRunLoopRemoveSource == null or l.cf.CFRunLoopRunInMode == null) return;
+    var o: ?Ref = null;
+    if (create(p, &onChange, &o) != 0) return;
+    const observer = o orelse return;
+    const app = l.ax.AXUIElementCreateApplication(p) orelse return l.release(observer);
+    _ = l.ax.AXUIElementSetMessagingTimeout(app, timeout_read);
+    var added: usize = 0;
+    var i: usize = @backingInt(N.AXValueChanged);
+    while (i < n_names) : (i += 1) {
+        const err = add(observer, app, l.names[i], null);
+        if (err == 0) added += 1;
+        // A hung app costs one read timeout here, not one per notification.
+        if (err == kAXErrorCannotComplete) break;
+    }
+    const source = sourceOf(observer);
+    if (added == 0 or source == null) {
+        l.release(app);
+        l.release(observer);
+        return;
+    }
+    obs_ref = observer;
+    obs_app = app;
+    obs_source = source;
+    obs_pid = p;
+    _ = attachHere(l);
+}
+
+/// Puts the observer's source on the calling thread's run loop, moving it
+/// off another thread's.
+fn attachHere(l: *const Lib) bool {
+    const src = obs_source orelse return false;
+    const here = l.cf.CFRunLoopGetCurrent.?() orelse return false;
+    if (obs_loop) |cur| {
+        if (cur == here) return true;
+        l.cf.CFRunLoopRemoveSource.?(cur, src, l.observe_mode);
+        l.release(cur);
+        obs_loop = null;
+    }
+    l.cf.CFRunLoopAddSource.?(here, src, l.observe_mode);
+    obs_loop = l.cf.CFRetain(here);
+    return true;
+}
+
+/// The number of UI changes seen so far for the watched app. Delivers what
+/// is queued by running only the observer's private run loop mode, for at
+/// most 2 ms. Null when nothing is watched.
+pub fn changes() ?u64 {
+    return changesWith(lib() catch return null);
+}
+
+fn changesWith(l: *const Lib) ?u64 {
+    if (obs_ref == null or !attachHere(l)) return null;
+    const run = l.cf.CFRunLoopRunInMode.?;
+    const handled_source = 4;
+    const end = nowNs() +| 2 * std.time.ns_per_ms;
+    while (run(l.observe_mode, 0, 1) == handled_source and nowNs() < end) {}
+    return obs_count;
+}
+
+pub fn unwatch() void {
+    switch (state) {
+        .ready => |*l| unwatchWith(l),
+        else => {},
+    }
+}
+
+fn unwatchWith(l: *const Lib) void {
+    if (obs_loop) |loop| {
+        if (obs_source) |src| l.cf.CFRunLoopRemoveSource.?(loop, src, l.observe_mode);
+        l.release(loop);
+    }
+    if (obs_app) |a| l.release(a);
+    if (obs_ref) |o| l.release(o);
+    obs_loop = null;
+    obs_app = null;
+    obs_ref = null;
+    obs_source = null;
+    obs_pid = 0;
+}
+
+// ---- OCR ----
+
+const kCGWindowListOptionIncludingWindow: u32 = 1 << 3;
+const kCGWindowImageBoundsIgnoreFraming: u32 = 1 << 0;
+const kCGWindowImageNominalResolution: u32 = 1 << 4;
+const vision_min_conf: f32 = 0.3;
+
+/// `ocr` grabs only `pid`'s own window (`kCGWindowListOptionIncludingWindow`),
+/// never what covers it, so the engine may OCR a window read by name.
+pub const ocr_reads_window = true;
+
+/// Appends text nodes that Vision finds in the pixels of `pid`'s window at
+/// `window` (screen points). Needs Screen Recording. Compile-checked only.
+pub fn ocr(b: *dom.Builder, window: dom.Rect, pid: i64) Error!void {
+    const l = try lib();
+    if (window.isEmpty()) return error.NotFound;
+    if (l.cg.CGPreflightScreenCaptureAccess) |f| if (!f()) return error.PermissionDenied;
+    const grab = l.cg.CGWindowListCreateImage orelse return error.Unsupported;
+    const free = l.cg.CGImageRelease orelse return error.Unsupported;
+    const p: i32 = if (pid > 0 and pid <= std.math.maxInt(i32)) @intCast(pid) else return error.NotFound;
+    // The image covers only the part of `window` the window really has, so
+    // boxes are mapped onto that part.
+    const w = cgWindow(l, p, window) orelse return error.NotFound;
+    const rect: CGRect = .{
+        .origin = .{ .x = @floatFromInt(w.area.x), .y = @floatFromInt(w.area.y) },
+        .size = .{ .width = @floatFromInt(w.area.w), .height = @floatFromInt(w.area.h) },
+    };
+    const img = grab(rect, kCGWindowListOptionIncludingWindow, w.number, kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution) orelse return error.PermissionDenied;
+    defer free(img);
+    var sink: OcrSink = .{ .b = b, .window = w.area };
+    try vision.recognize(img, &sink, OcrSink.line);
+    // Vision's fast level reports coarse confidences (0.3, 0.5, 1); its
+    // lines are already filtered, so a lower floor than Tesseract's.
+    _ = try ocr_words.addWords(b, sink.words.items, .{ .min_conf = vision_min_conf });
+}
+
+/// Collects Vision's words as `ocr.Word`s, with their text copied into the
+/// snapshot's arena.
+const OcrSink = struct {
+    b: *dom.Builder,
+    window: dom.Rect,
+    words: std.ArrayList(ocr_words.Word) = .empty,
+
+    fn line(s: *OcrSink, l: vision.Line) Error!void {
+        const a = s.b.snap.allocator();
+        const t = try a.dupe(u8, l.text);
+        try s.words.append(a, .{
+            .text = t,
+            .box = tables.visionRect(s.window, l.x, l.y, l.w, l.h),
+            .conf = l.conf,
+            .line = l.line,
+        });
+    }
+};
+
+/// `pid`'s on-screen normal window that overlaps `want` the most: its window
+/// number and the overlap.
+fn cgWindow(l: *const Lib, pid: i32, want: dom.Rect) ?struct { number: u32, area: dom.Rect } {
+    const k_num = l.cg.kCGWindowNumber orelse return null;
+    const k_bounds = l.cg.kCGWindowBounds orelse return null;
+    const rectFrom = l.cg.CGRectMakeWithDictionaryRepresentation orelse return null;
+    const list = l.cg.CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, 0) orelse return null;
+    defer l.release(list);
+    var best: ?u32 = null;
+    var best_rect: dom.Rect = .{};
+    var best_area: i64 = 0;
+    const n = l.cf.CFArrayGetCount(list);
+    var i: CFIndex = 0;
+    while (i < n) : (i += 1) {
+        const d = l.cf.CFArrayGetValueAtIndex(list, i) orelse continue;
+        if ((number(l, l.cf.CFDictionaryGetValue(d, l.cg.kCGWindowLayer.*)) orelse 1) != 0) continue;
+        if ((number(l, l.cf.CFDictionaryGetValue(d, l.cg.kCGWindowOwnerPID.*)) orelse -1) != @as(f64, @floatFromInt(pid))) continue;
+        const num = small(u32, number(l, l.cf.CFDictionaryGetValue(d, k_num.*))) orelse continue;
+        const bd = l.cf.CFDictionaryGetValue(d, k_bounds.*) orelse continue;
+        var r: CGRect = undefined;
+        if (!rectFrom(bd, &r)) continue;
+        const hit = tables.intersect(rectOf(r), want) orelse continue;
+        const area = @as(i64, hit.w) * hit.h;
+        if (area > best_area) {
+            best_area = area;
+            best = num;
+            best_rect = hit;
+        }
+    }
+    return .{ .number = best orelse return null, .area = best_rect };
+}
+
 test {
     // Type-checks every function here on `glide-check` for macOS, whether or
     // not the API calls it yet, and runs the pure table tests there too.
     if (builtin.os.tag.isDarwin()) std.testing.refAllDecls(@This());
     _ = tables;
+    _ = vision;
 }
 
 // ---- Tests ----
@@ -1291,6 +2192,13 @@ const Fake = struct {
         visible: []const El = &.{},
         actions: []const []const u8 = &.{},
         settable: bool = false,
+        /// Menu items: AXMenuItemCmdChar and AXMenuItemCmdModifiers, and
+        /// AXEnabled when set.
+        cmd: []const u8 = "",
+        cmd_mods: f64 = 0,
+        enabled: ?bool = null,
+        /// Applications: AXMenuBar.
+        menubar: ?*const El = null,
     };
     const Obj = struct {
         kind: Kind,
@@ -1301,6 +2209,9 @@ const Fake = struct {
         vtype: u32 = 0,
         xy: [2]f64 = .{ 0, 0 },
         el: ?*const El = null,
+        /// Events: flags and the user-data tag.
+        flags: u64 = 0,
+        tag: i64 = 0,
     };
 
     var all: std.ArrayList(*Obj) = .empty;
@@ -1312,6 +2223,28 @@ const Fake = struct {
     var system: El = .{ .role = "AXSystemWide" };
     var app: *const El = undefined;
     var yes: Ref = undefined;
+    /// AXPress calls and the element last pressed.
+    var presses: usize = 0;
+    var pressed: ?*const El = null;
+    /// HID event counters by event type, and the pointer.
+    var hid: [32]u32 = @splat(0);
+    var pointer: CGPoint = .{ .x = 0, .y = 0 };
+    /// Events posted: to the HID tap (pid 0) or to one process.
+    const Posted = struct { pid: i32, kind: u32, code: u16, flags: u64, tag: i64 };
+    var posted: std.ArrayList(Posted) = .empty;
+    /// The layout id the preferences report.
+    var layout_id: []const u8 = "com.apple.keylayout.US";
+    /// AXObserver: the callback, notifications registered, notifications
+    /// waiting to be delivered, and sources on a run loop.
+    var observer_cb: ?*const ObserverCallback = null;
+    var notes: usize = 0;
+    var queued: usize = 0;
+    var attached: i32 = 0;
+    var run_loop: Ref = undefined;
+    var loop_source: Ref = undefined;
+    /// Batch reads of this element fail (the app is busy) this many times.
+    var busy_el: ?*const El = null;
+    var busy_reads: usize = 0;
 
     fn o(r: Ref) *Obj {
         return @ptrCast(@alignCast(r));
@@ -1345,6 +2278,14 @@ const Fake = struct {
         }
         all.deinit(testing.allocator);
         all = .empty;
+        posted.deinit(testing.allocator);
+        posted = .empty;
+        observer_cb = null;
+        notes = 0;
+        queued = 0;
+        attached = 0;
+        busy_el = null;
+        busy_reads = 0;
     }
 
     fn retain(r: Ref) callconv(.c) Ref {
@@ -1416,7 +2357,93 @@ const Fake = struct {
         if (eql(u8, n, "AXVisibleRows")) return if (e.visible.len > 0) elems(e.visible) else null;
         if (eql(u8, n, "AXFocusedApplication")) return elem(app);
         if (eql(u8, n, "AXFocusedWindow")) return if (e.kids.len > 0) elem(&e.kids[0]) else null;
+        if (eql(u8, n, "AXMenuBar")) return if (e.menubar) |m| elem(m) else null;
+        if (eql(u8, n, "AXMenuItemCmdChar")) return if (e.cmd.len > 0) str(e.cmd) else null;
+        if (eql(u8, n, "AXMenuItemCmdModifiers")) return if (e.cmd.len > 0) new(.{ .kind = .number, .num = e.cmd_mods }) else null;
+        if (eql(u8, n, "AXEnabled")) return if (e.enabled) |on| new(.{ .kind = .boolean, .num = @floatFromInt(@intFromBool(on)) }) else null;
         return null;
+    }
+    fn performAction(r: Ref, action: Ref) callconv(.c) AXError {
+        if (!std.mem.eql(u8, o(action).str, "AXPress")) return kAXErrorActionUnsupported;
+        presses += 1;
+        pressed = o(r).el;
+        return 0;
+    }
+    fn hash(r: Ref) callconv(.c) c_ulong {
+        return if (o(r).el) |e| @intFromPtr(e) else @intFromPtr(r);
+    }
+    fn createApp(_: i32) callconv(.c) ?Ref {
+        return elem(app);
+    }
+    fn counter(_: i32, t: u32) callconv(.c) u32 {
+        return if (t < hid.len) hid[t] else 0;
+    }
+    fn createEvent(_: ?Ref) callconv(.c) ?Ref {
+        return new(.{ .kind = .value });
+    }
+    fn location(e: Ref) callconv(.c) CGPoint {
+        // A posted event has a type; CGEventCreate(NULL) reads the pointer.
+        if (o(e).vtype != 0) return .{ .x = o(e).xy[0], .y = o(e).xy[1] };
+        return pointer;
+    }
+    fn mouseEvent(_: ?Ref, t: u32, p: CGPoint, _: u32) callconv(.c) ?Ref {
+        return new(.{ .kind = .value, .vtype = t, .xy = .{ p.x, p.y } });
+    }
+    fn keyEvent(_: ?Ref, code: u16, down: bool) callconv(.c) ?Ref {
+        return new(.{ .kind = .value, .vtype = if (down) 10 else 11, .num = @floatFromInt(code) });
+    }
+    fn setField(e: Ref, f: u32, v: i64) callconv(.c) void {
+        if (f == kCGEventSourceUserData) o(e).tag = v;
+    }
+    fn setFlags(e: Ref, f: u64) callconv(.c) void {
+        o(e).flags = f;
+    }
+    fn setUnicode(_: Ref, _: c_ulong, _: [*]const u16) callconv(.c) void {}
+    fn eventType(e: Ref) callconv(.c) u32 {
+        return o(e).vtype;
+    }
+    fn record(pid: i32, e: Ref) void {
+        const x = o(e);
+        posted.append(testing.allocator, .{ .pid = pid, .kind = x.vtype, .code = @intFromFloat(x.num), .flags = x.flags, .tag = x.tag }) catch @panic("OOM");
+    }
+    fn postHid(_: u32, e: Ref) callconv(.c) void {
+        record(0, e);
+    }
+    fn postPid(pid: i32, e: Ref) callconv(.c) void {
+        record(pid, e);
+    }
+    fn cstring(_: ?Ref, s: [*:0]const u8, _: u32) callconv(.c) ?Ref {
+        return str(std.mem.span(s));
+    }
+    fn prefValue(_: Ref, _: Ref) callconv(.c) ?Ref {
+        return str(layout_id);
+    }
+    fn observerCreate(_: i32, cb: *const ObserverCallback, out: *?Ref) callconv(.c) AXError {
+        observer_cb = cb;
+        out.* = new(.{ .kind = .value });
+        return 0;
+    }
+    fn addNote(_: Ref, _: Ref, _: Ref, _: ?*anyopaque) callconv(.c) AXError {
+        notes += 1;
+        return 0;
+    }
+    fn sourceOf(_: Ref) callconv(.c) ?Ref {
+        return loop_source;
+    }
+    fn currentLoop() callconv(.c) ?Ref {
+        return run_loop;
+    }
+    fn addSource(_: Ref, _: Ref, _: Ref) callconv(.c) void {
+        attached += 1;
+    }
+    fn removeSource(_: Ref, _: Ref, _: Ref) callconv(.c) void {
+        attached -= 1;
+    }
+    fn runInMode(_: Ref, _: f64, _: Boolean) callconv(.c) i32 {
+        if (queued == 0) return 3;
+        queued -= 1;
+        observer_cb.?(loop_source, loop_source, loop_source, null);
+        return 4;
     }
     fn copyAttr(r: Ref, n: Ref, out: *?Ref) callconv(.c) AXError {
         out.* = attr(o(r).el.?, o(n).str) orelse return -25205;
@@ -1432,6 +2459,10 @@ const Fake = struct {
     }
     fn copyMultiple(r: Ref, names: Ref, _: u32, out: *?Ref) callconv(.c) AXError {
         const e = o(r).el.?;
+        if (busy_el == e and busy_reads > 0) {
+            busy_reads -= 1;
+            return kAXErrorCannotComplete;
+        }
         const ns = o(names).items;
         const items = testing.allocator.alloc(Ref, ns.len) catch @panic("OOM");
         for (ns, items) |n, *slot| slot.* = attr(e, o(n).str) orelse new(.{ .kind = .value, .vtype = kAXValueAXErrorType });
@@ -1491,6 +2522,37 @@ const Fake = struct {
         l.cf = undefined;
         l.ax = undefined;
         l.cg = undefined;
+        // Optional symbols are missing unless a test sets them.
+        inline for (.{ &l.cf, &l.ax, &l.cg }) |part| {
+            const info = @typeInfo(@TypeOf(part.*)).@"struct";
+            inline for (info.field_names, info.field_types) |f, T| {
+                if (@typeInfo(T) == .optional) @field(part.*, f) = null;
+            }
+        }
+        l.cf.CFHash = &hash;
+        l.ax.AXUIElementPerformAction = &performAction;
+        l.ax.AXUIElementCreateApplication = &createApp;
+        l.cg.CGEventSourceCounterForEventType = &counter;
+        l.cg.CGEventCreate = &createEvent;
+        l.cg.CGEventGetLocation = &location;
+        l.cg.CGEventGetType = &eventType;
+        l.cg.CGEventCreateMouseEvent = &mouseEvent;
+        l.cg.CGEventCreateKeyboardEvent = &keyEvent;
+        l.cg.CGEventSetIntegerValueField = &setField;
+        l.cg.CGEventSetFlags = &setFlags;
+        l.cg.CGEventKeyboardSetUnicodeString = &setUnicode;
+        l.cg.CGEventPost = &postHid;
+        l.cg.CGEventPostToPid = &postPid;
+        l.cf.CFStringCreateWithCString = &cstring;
+        l.ax.AXObserverCreate = &observerCreate;
+        l.ax.AXObserverAddNotification = &addNote;
+        l.ax.AXObserverGetRunLoopSource = &sourceOf;
+        l.cf.CFRunLoopGetCurrent = &currentLoop;
+        l.cf.CFRunLoopAddSource = &addSource;
+        l.cf.CFRunLoopRemoveSource = &removeSource;
+        l.cf.CFRunLoopRunInMode = &runInMode;
+        run_loop = new(.{ .kind = .value });
+        loop_source = new(.{ .kind = .value });
         l.cf.CFRetain = &retain;
         l.cf.CFRelease = &release;
         l.cf.CFPreferencesCopyAppValue = null;
@@ -1528,6 +2590,12 @@ const Fake = struct {
         for (full) |n| _ = retain(n);
         l.fetch_lite = array(lite);
         l.fetch = array(full);
+        inline for (.{ .{ &l.menu_fetch, &menu_attrs }, .{ &l.press_fetch, &press_attrs } }) |pair| {
+            const names = testing.allocator.alloc(Ref, pair[1].len) catch @panic("OOM");
+            for (pair[1], names) |a, *slot| slot.* = retain(l.names[@backingInt(a)]);
+            pair[0].* = array(names);
+        }
+        l.observe_mode = str("VouyGlideObserve");
         l.system = elem(&system);
         l.source = null;
         l.proc = null;
@@ -1631,4 +2699,382 @@ test "the walker reads menus, skips what is hidden and releases every copy" {
     for (s.nodes.items) |n| if (n.handle != 0) l.release(@ptrFromInt(n.handle));
     try testing.expect(!F.bad);
     try testing.expectEqual(baseline, F.live);
+}
+
+test "menu shortcuts press the first enabled item and release every copy" {
+    const F = Fake;
+    defer F.deinit();
+    defer F.presses = 0;
+    const apple = [_]F.El{.{ .role = "AXMenu", .kids = &.{
+        .{ .role = "AXMenuItem", .title = "Log Out", .cmd = "Q", .cmd_mods = 1, .enabled = true },
+    } }};
+    const app_menu = [_]F.El{.{ .role = "AXMenu", .kids = &.{
+        .{ .role = "AXMenuItem", .title = "Quit Fake", .cmd = "Q", .enabled = true },
+        .{ .role = "AXMenuItem", .title = "Services", .kids = &.{.{ .role = "AXMenu", .kids = &.{
+            .{ .role = "AXMenuItem", .title = "Make Sticky", .cmd = "Y", .cmd_mods = 1, .enabled = true },
+        } }} },
+    } }};
+    const file_menu = [_]F.El{.{ .role = "AXMenu", .kids = &.{
+        .{ .role = "AXMenuItem", .title = "New", .cmd = "N", .enabled = true },
+        .{ .role = "AXMenuItem", .title = "Save", .cmd = "S", .enabled = true },
+        .{ .role = "AXMenuItem", .title = "Save As…", .cmd = "S", .cmd_mods = 1, .enabled = true },
+        .{ .role = "AXMenuItem", .title = "Export", .kids = &.{.{ .role = "AXMenu", .kids = &.{
+            .{ .role = "AXMenuItem", .title = "PDF", .cmd = "E", .cmd_mods = 3, .enabled = true },
+        } }} },
+    } }};
+    const edit_menu = [_]F.El{.{ .role = "AXMenu", .kids = &.{
+        .{ .role = "AXMenuItem", .title = "Undo", .cmd = "Z", .enabled = false },
+        .{ .role = "AXMenuItem", .title = "Paste", .cmd = "V", .enabled = false },
+        .{ .role = "AXMenuItem", .title = "Paste and Match Style", .cmd = "V", .enabled = true },
+    } }};
+    const bar = F.El{ .role = "AXMenuBar", .kids = &.{
+        .{ .role = "AXMenuBarItem", .title = "Apple", .kids = &apple },
+        .{ .role = "AXMenuBarItem", .title = "Fake", .kids = &app_menu },
+        .{ .role = "AXMenuBarItem", .title = "File", .kids = &file_menu },
+        .{ .role = "AXMenuBarItem", .title = "Edit", .kids = &edit_menu },
+    } };
+    const app = F.El{ .role = "AXApplication", .title = "Fake", .menubar = &bar };
+    F.app = &app;
+    const l = F.fakeLib();
+    const baseline = F.live;
+    defer {
+        menuForget(&l);
+        menuClear(&l);
+    }
+
+    var buf: [64]u8 = undefined;
+    const cmd: backend.Modifiers = .{ .super = true };
+    try testing.expectEqualStrings("Save", (try menuItem(&l, 4242, "s", cmd, &buf, true)).?);
+    try testing.expectEqualStrings("Save", F.pressed.?.title);
+    try testing.expectEqualStrings("Save As…", (try menuItem(&l, 4242, "S", cmd, &buf, true)).?);
+    // Submenus are read, but not the app menu's (Services).
+    try testing.expectEqualStrings("PDF", (try menuItem(&l, 4242, "e", .{ .super = true, .shift = true, .alt = true }, &buf, true)).?);
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "y", .{ .super = true, .shift = true }, &buf, true));
+    // The Apple menu is never pressed; the app menu is.
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "q", .{ .super = true, .shift = true }, &buf, true));
+    try testing.expectEqualStrings("Quit Fake", (try menuItem(&l, 4242, "q", cmd, &buf, false)).?);
+    // (A press now would press only that item; the presses below are not
+    // preceded by a find.)
+    menuForget(&l);
+    // A disabled item is skipped for the next enabled one with the key, and
+    // when none is enabled the caller posts the keys instead.
+    try testing.expectEqualStrings("Paste and Match Style", (try menuItem(&l, 4242, "v", cmd, &buf, true)).?);
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "z", cmd, &buf, true));
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "k", cmd, &buf, true));
+    // Find reads the title without pressing.
+    const before = F.presses;
+    try testing.expectEqualStrings("New", (try menuItem(&l, 4242, "n", cmd, &buf, false)).?);
+    try testing.expectEqual(before, F.presses);
+    try testing.expectEqual(@as(usize, 4), F.presses);
+    // Every shortcut outside the Apple menu and Services is cached.
+    try testing.expectEqual(@as(usize, 8), menu_len);
+    menuForget(&l);
+    menuClear(&l);
+    try testing.expectEqual(baseline, F.live);
+    try testing.expect(!F.bad);
+}
+
+test "a menu press after a find presses only the item found, as it was gated" {
+    const F = Fake;
+    defer F.deinit();
+    defer F.presses = 0;
+    var items = [_]F.El{
+        .{ .role = "AXMenuItem", .title = "Delete", .cmd = "X", .enabled = true },
+        .{ .role = "AXMenuItem", .title = "Cut", .cmd = "X", .enabled = true },
+    };
+    const edit_menu = [_]F.El{.{ .role = "AXMenu", .kids = &items }};
+    const bar = F.El{ .role = "AXMenuBar", .kids = &.{
+        .{ .role = "AXMenuBarItem", .title = "Apple" },
+        .{ .role = "AXMenuBarItem", .title = "Fake" },
+        .{ .role = "AXMenuBarItem", .title = "Edit", .kids = &edit_menu },
+    } };
+    const app = F.El{ .role = "AXApplication", .title = "Fake", .menubar = &bar };
+    F.app = &app;
+    const l = F.fakeLib();
+    const baseline = F.live;
+    defer {
+        menuForget(&l);
+        menuClear(&l);
+    }
+    var buf: [64]u8 = undefined;
+    const cmd: backend.Modifiers = .{ .super = true };
+
+    // Find, then press: the item found.
+    try testing.expectEqualStrings("Delete", (try menuItem(&l, 4242, "x", cmd, &buf, false)).?);
+    try testing.expectEqualStrings("Delete", (try menuItem(&l, 4242, "x", cmd, &buf, true)).?);
+    try testing.expectEqual(@as(usize, 1), F.presses);
+    // The item found is disabled before the press: nothing is pressed, not
+    // the next item with the key, whose title was never gated.
+    try testing.expectEqualStrings("Delete", (try menuItem(&l, 4242, "x", cmd, &buf, false)).?);
+    items[0].enabled = false;
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "x", cmd, &buf, true));
+    try testing.expectEqual(@as(usize, 1), F.presses);
+    // Retitled between find and press: nothing either.
+    items[0].enabled = true;
+    try testing.expectEqualStrings("Delete", (try menuItem(&l, 4242, "x", cmd, &buf, false)).?);
+    items[0].title = "Delete All";
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "x", cmd, &buf, true));
+    items[0].title = "Delete";
+    try testing.expectEqual(@as(usize, 1), F.presses);
+    // The first item cannot be read during the find (the app is busy): the
+    // find stops there, and the press after it presses nothing, though the
+    // item reads fine by then.
+    F.busy_el = &items[0];
+    F.busy_reads = 1;
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "x", cmd, &buf, false));
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "x", cmd, &buf, true));
+    try testing.expectEqual(@as(usize, 1), F.presses);
+    // A press for another shortcut than the find's presses nothing.
+    try testing.expectEqualStrings("Delete", (try menuItem(&l, 4242, "x", cmd, &buf, false)).?);
+    try testing.expectEqual(@as(?[]const u8, null), try menuItem(&l, 4242, "x", .{ .super = true, .shift = true }, &buf, true));
+    // Without a find, the first enabled item, as AppKit does.
+    items[0].enabled = false;
+    try testing.expectEqualStrings("Cut", (try menuItem(&l, 4242, "x", cmd, &buf, true)).?);
+    try testing.expectEqual(@as(usize, 2), F.presses);
+    menuForget(&l);
+    menuClear(&l);
+    try testing.expectEqual(baseline, F.live);
+    try testing.expect(!F.bad);
+}
+
+test "a shortcut the app moved since the walk is looked up again" {
+    const F = Fake;
+    defer F.deinit();
+    defer F.presses = 0;
+    var items = [_]F.El{
+        .{ .role = "AXMenuItem", .title = "Close Window", .cmd = "W", .enabled = true },
+        .{ .role = "AXMenuItem", .title = "Close Tab", .enabled = true },
+    };
+    const file_menu = [_]F.El{.{ .role = "AXMenu", .kids = &items }};
+    const bar = F.El{ .role = "AXMenuBar", .kids = &.{
+        .{ .role = "AXMenuBarItem", .title = "Apple" },
+        .{ .role = "AXMenuBarItem", .title = "Fake" },
+        .{ .role = "AXMenuBarItem", .title = "File", .kids = &file_menu },
+    } };
+    const app = F.El{ .role = "AXApplication", .title = "Fake", .menubar = &bar };
+    F.app = &app;
+    const l = F.fakeLib();
+    const baseline = F.live;
+    defer {
+        menuForget(&l);
+        menuClear(&l);
+    }
+    var buf: [64]u8 = undefined;
+    const cmd: backend.Modifiers = .{ .super = true };
+    try testing.expectEqualStrings("Close Window", (try menuItem(&l, 4242, "w", cmd, &buf, false)).?);
+    // A second tab opens: cmd+W moves to Close Tab, under the same menu bar.
+    items[0].cmd_mods = 1;
+    items[1].cmd = "W";
+    try testing.expectEqualStrings("Close Tab", (try menuItem(&l, 4242, "w", cmd, &buf, false)).?);
+    try testing.expectEqualStrings("Close Tab", (try menuItem(&l, 4242, "w", cmd, &buf, true)).?);
+    try testing.expectEqualStrings("Close Tab", F.pressed.?.title);
+    try testing.expectEqual(@as(usize, 1), F.presses);
+    menuForget(&l);
+    menuClear(&l);
+    try testing.expectEqual(baseline, F.live);
+    try testing.expect(!F.bad);
+}
+
+test "user input counts presses and far pointer moves, not Vouy's own" {
+    const F = Fake;
+    defer F.deinit();
+    const l = F.fakeLib();
+    defer {
+        F.hid = @splat(0);
+        F.pointer = .{ .x = 0, .y = 0 };
+        user_started = false;
+        user_count = 0;
+    }
+    const start = userInputsWith(&l).?;
+    // The user presses a key and clicks.
+    F.hid[kCGEventKeyDown] += 1;
+    F.hid[kCGEventLeftMouseDown] += 1;
+    try testing.expectEqual(start + 2, userInputsWith(&l).?);
+    // Vouy posts two presses: they are not the user's.
+    F.hid[kCGEventKeyDown] += 2;
+    own_presses += 2;
+    try testing.expectEqual(start + 2, userInputsWith(&l).?);
+    // A small move is not a takeover; a far one is.
+    F.pointer = .{ .x = 5, .y = 5 };
+    try testing.expectEqual(start + 2, userInputsWith(&l).?);
+    F.pointer = .{ .x = 300, .y = 200 };
+    try testing.expectEqual(start + 3, userInputsWith(&l).?);
+    // The pointer moved to where Vouy put it.
+    own_x = 600;
+    own_y = 400;
+    F.pointer = .{ .x = 600, .y = 400 };
+    try testing.expectEqual(start + 3, userInputsWith(&l).?);
+    // Without the counters, takeover is unknown.
+    var none = l;
+    none.cg.CGEventSourceCounterForEventType = null;
+    try testing.expectEqual(@as(?u64, null), userInputsWith(&none));
+}
+
+test "user input: Vouy's presses the counter shows late, and pointer moves near Vouy's spot" {
+    const F = Fake;
+    defer F.deinit();
+    const l = F.fakeLib();
+    defer {
+        F.hid = @splat(0);
+        F.pointer = .{ .x = 0, .y = 0 };
+        user_started = false;
+        user_count = 0;
+        own_x = -1e9;
+        own_y = -1e9;
+    }
+    const start = userInputsWith(&l).?;
+    // Vouy posts two key presses; the counter has not counted them yet.
+    own_presses += 2;
+    try testing.expectEqual(start, userInputsWith(&l).?);
+    // Now it has: still Vouy's own.
+    F.hid[kCGEventKeyDown] += 2;
+    try testing.expectEqual(start, userInputsWith(&l).?);
+    // A press of the user's own counts.
+    F.hid[kCGEventKeyDown] += 1;
+    try testing.expectEqual(start + 1, userInputsWith(&l).?);
+    // Vouy clicks 300 pt away while the cursor still shows the old spot...
+    try inputWith(&l, .{ .click = .{ .x = 300, .y = 300 } });
+    try testing.expectEqual(start + 1, userInputsWith(&l).?);
+    // ...then the hand nudges the mouse 4 pt from Vouy's spot: not a takeover.
+    F.pointer = .{ .x = 304, .y = 300 };
+    try testing.expectEqual(start + 1, userInputsWith(&l).?);
+    // The counter catches up with the click's press.
+    F.hid[kCGEventLeftMouseDown] += 1;
+    try testing.expectEqual(start + 1, userInputsWith(&l).?);
+    // A real move away from it counts.
+    F.pointer = .{ .x = 500, .y = 100 };
+    try testing.expectEqual(start + 2, userInputsWith(&l).?);
+}
+
+test "ghost input goes to the app only, tagged, and is not counted as Vouy's HID input" {
+    const F = Fake;
+    defer F.deinit();
+    const l = F.fakeLib();
+    const baseline = F.live;
+    const presses = own_presses;
+    try ghostWith(&l, .{ .click = .{ .x = 10, .y = 20 } }, 4242);
+    // Move, down, up: all to the app, none to the HID tap.
+    try testing.expectEqual(@as(usize, 3), F.posted.items.len);
+    for (F.posted.items) |e| {
+        try testing.expectEqual(@as(i32, 4242), e.pid);
+        try testing.expectEqual(input_tag, e.tag);
+    }
+    try testing.expectEqual(presses, own_presses);
+    try testing.expectEqual(@as(i32, 0), ghost_pid);
+    // Live input goes to the HID tap and counts as Vouy's own press.
+    try inputWith(&l, .{ .click = .{ .x = 10, .y = 20 } });
+    try testing.expectEqual(@as(usize, 6), F.posted.items.len);
+    try testing.expectEqual(@as(i32, 0), F.posted.items[5].pid);
+    try testing.expectEqual(presses + 1, own_presses);
+    try testing.expectEqual(@as(f64, 10), own_x);
+    try ghostWith(&l, .{ .text = "hi" }, 4242);
+    try testing.expectEqual(@as(i32, 4242), F.posted.items[F.posted.items.len - 1].pid);
+    // No process, or no CGEventPostToPid.
+    try testing.expectError(error.NotFound, ghostWith(&l, .{ .move = .{ .x = 1, .y = 1 } }, 0));
+    var old = l;
+    old.cg.CGEventPostToPid = null;
+    try testing.expectError(error.Unsupported, ghostWith(&old, .{ .move = .{ .x = 1, .y = 1 } }, 4242));
+    try testing.expectEqual(baseline, F.live);
+    try testing.expect(!F.bad);
+}
+
+/// AZERTY in brief: a and q swapped, z and w swapped, digits under Shift
+/// and under Command.
+const FakeAzerty = struct {
+    fn translate(_: FakeAzerty, code: u16, mods: u32) ?u21 {
+        const shift = mods & tables.uc_shift != 0;
+        const command = mods & tables.uc_command != 0;
+        if (mods & tables.uc_option != 0) return null;
+        return switch (code) {
+            0x00 => if (shift) 'Q' else 'q',
+            0x0C => if (shift) 'A' else 'a',
+            0x06 => if (shift) 'W' else 'w',
+            0x0D => if (shift) 'Z' else 'z',
+            0x12 => if (shift or command) '1' else '&',
+            else => null,
+        };
+    }
+};
+
+test "shortcuts and keys use the layout's own key codes" {
+    const F = Fake;
+    defer F.deinit();
+    var l = F.fakeLib();
+    l.cf.CFPreferencesCopyAppValue = &F.prefValue;
+    const id = "com.apple.keylayout.French";
+    F.layout_id = id;
+    defer F.layout_id = "com.apple.keylayout.US";
+    kb_table = tables.buildLayout(FakeAzerty{}, FakeAzerty.translate);
+    @memcpy(kb_id[0..id.len], id);
+    kb_id_len = id.len;
+    kb_built = true;
+    defer kb_built = false;
+    const baseline = F.live;
+    const cmd: backend.Modifiers = .{ .super = true };
+
+    // Cmd+A: Command down, the AZERTY "a" key (ANSI q), Command up.
+    try keyCombo(&l, "a", cmd);
+    try testing.expectEqual(@as(usize, 4), F.posted.items.len);
+    try testing.expectEqual(@as(u16, 0x37), F.posted.items[0].code);
+    try testing.expectEqual(@as(u16, 0x0C), F.posted.items[1].code);
+    try testing.expectEqual(tables.flag_command, F.posted.items[1].flags);
+    // Cmd+1 takes the Command layer: the digit key without Shift.
+    F.posted.clearRetainingCapacity();
+    try keyCombo(&l, "1", cmd);
+    try testing.expectEqual(@as(u16, 0x12), F.posted.items[1].code);
+    try testing.expectEqual(tables.flag_command, F.posted.items[1].flags);
+    // Cmd+Shift+Z.
+    F.posted.clearRetainingCapacity();
+    try keyCombo(&l, "Z", cmd);
+    try testing.expectEqual(@as(u16, 0x0D), F.posted.items[2].code);
+    try testing.expectEqual(tables.flag_command | tables.flag_shift, F.posted.items[2].flags);
+    // Not on this layout: refused, nothing posted.
+    F.posted.clearRetainingCapacity();
+    try testing.expectError(error.Unsupported, keyCombo(&l, "x", cmd));
+    try testing.expectEqual(@as(usize, 0), F.posted.items.len);
+    // A plain key is the layout's key; one the layout lacks is typed as text.
+    try keyCombo(&l, "q", .{});
+    try testing.expectEqual(@as(u16, 0x00), F.posted.items[0].code);
+    F.posted.clearRetainingCapacity();
+    try keyCombo(&l, "x", .{});
+    try testing.expectEqual(@as(u16, 0), F.posted.items[0].code);
+    try testing.expectEqual(@as(usize, 2), F.posted.items.len);
+    // Named keys never need the layout.
+    F.posted.clearRetainingCapacity();
+    try keyCombo(&l, "enter", .{});
+    try testing.expectEqual(@as(u16, 0x24), F.posted.items[0].code);
+    try testing.expectEqual(baseline, F.live);
+    try testing.expect(!F.bad);
+}
+
+test "settle counts AXObserver notifications on the calling thread" {
+    const F = Fake;
+    defer F.deinit();
+    const l = F.fakeLib();
+    const baseline = F.live;
+    defer obs_count = 0;
+    watchWith(&l, 4242);
+    try testing.expectEqual(@as(usize, 8), F.notes);
+    try testing.expectEqual(@as(i32, 1), F.attached);
+    const start = changesWith(&l).?;
+    F.queued = 3;
+    try testing.expectEqual(start + 3, changesWith(&l).?);
+    try testing.expectEqual(start + 3, changesWith(&l).?);
+    // The same app again: nothing is registered twice.
+    watchWith(&l, 4242);
+    try testing.expectEqual(@as(usize, 8), F.notes);
+    // Another app: the old observer goes, a new one comes.
+    watchWith(&l, 77);
+    try testing.expectEqual(@as(usize, 16), F.notes);
+    try testing.expectEqual(@as(i32, 1), F.attached);
+    unwatchWith(&l);
+    try testing.expectEqual(@as(i32, 0), F.attached);
+    try testing.expectEqual(@as(?u64, null), changesWith(&l));
+    // Without AXObserver there is no event source: the engine polls.
+    var old = l;
+    old.ax.AXObserverCreate = null;
+    watchWith(&old, 4242);
+    try testing.expectEqual(@as(?u64, null), changesWith(&old));
+    try testing.expectEqual(baseline, F.live);
+    try testing.expect(!F.bad);
 }

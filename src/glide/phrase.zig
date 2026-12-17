@@ -265,6 +265,13 @@ const not_app = [_][]const u8{
     "this", "that",      "these",    "those",      "over",   "again", "tab",   "tabs",
     "mode", "something", "anything", "everything",
 } ++ ordinals;
+/// Last words of "open <x>" that name a part of a window, not an app.
+/// Not "panel": "Control Panel" is an app.
+const ui_words = [_][]const u8{
+    "menu",    "submenu", "menubar", "tab",     "tabs",    "dialog", "dialogue", "window",
+    "pane",    "sidebar", "toolbar", "popup",   "popover", "drawer", "sheet",    "inspector",
+    "palette", "section", "screen",  "overlay",
+};
 /// What "find <text> on this page" can name.
 const page_words = [_][]const u8{ "page", "document", "doc", "file", "tab", "site", "website", "webpage" };
 
@@ -342,6 +349,13 @@ pub fn parse(text: []const u8) ?Command {
         // "start recording", "start typing": an activity, not an app. Only
         // for "start": "open Snipping Tool" and "open Mailspring" are apps.
         if (std.mem.eql(u8, verb, "start") and std.mem.endsWith(u8, w.at(at), "ing")) return null;
+        // "open the file menu", "open the Display tab", "open the print
+        // dialog": a part of the window, not an app. Tier 1 looks for an
+        // element by that name; "launch" or "start" one goes to the model.
+        if (oneOf(w.at(to - 1), &ui_words)) {
+            if (!std.mem.eql(u8, verb, "open")) return null;
+            return if (targetOf(&w, at, to, .open)) |t| .{ .target = t } else null;
+        }
         const n = appName(&w, at, to) orelse return null;
         return .{ .open_app = .{ .name = n, .or_element = std.mem.eql(u8, verb, "open") } };
     }
@@ -678,6 +692,20 @@ fn expectTarget(text: []const u8, verb: Verb, target: []const u8, value: []const
     try testing.expectEqualStrings(target, c.target.text);
     try testing.expectEqualStrings(value, c.target.value);
     try testing.expectEqual(role, c.target.role);
+}
+
+test "open a menu, tab or dialog is tier 1, not an app" {
+    try expectTarget("open the file menu", .open, "file", "", .menu);
+    try expectTarget("open the File menu", .open, "File", "", .menu);
+    try expectTarget("open the Display tab", .open, "Display", "", .tab);
+    try expectTarget("open the print dialog", .open, "print dialog", "", null);
+    try expectTarget("open up the settings window", .open, "settings window", "", null);
+    try testing.expect(parse("launch the file menu") == null);
+    try testing.expect(parse("start the print dialog") == null);
+    // Apps still open, also ones named like a part of a window.
+    try expectApp("open Control Panel", "Control Panel", true);
+    try expectApp("open Safari", "Safari", true);
+    try expectKey("open a new tab", "t", primary);
 }
 
 test "open apps and urls" {

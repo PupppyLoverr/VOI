@@ -39,10 +39,52 @@ const Fns = struct {
     XSetErrorHandler: *const fn (ErrorHandler) callconv(.c) ErrorHandler,
     XChangeProperty: *const fn (*Display, c_ulong, c_ulong, c_ulong, c_int, c_int, [*]const u8, c_int) callconv(.c) c_int,
     XDeleteProperty: *const fn (*Display, c_ulong, c_ulong) callconv(.c) c_int,
+    // Window geometry, for the HiDPI scale (optional: never fails the table).
+    XQueryTree: ?*const fn (*Display, c_ulong, *c_ulong, *c_ulong, *?[*]c_ulong, *c_uint) callconv(.c) c_int,
+    XGetWindowAttributes: ?*const fn (*Display, c_ulong, *WindowAttributes) callconv(.c) c_int,
+    XTranslateCoordinates: ?*const fn (*Display, c_ulong, c_ulong, c_int, c_int, *c_int, *c_int, *c_ulong) callconv(.c) c_int,
+    // XSETTINGS owner, for the scale GTK takes from Gdk/WindowScalingFactor.
+    XGetSelectionOwner: ?*const fn (*Display, c_ulong) callconv(.c) c_ulong,
+    // The window keys go to without a window manager (`focusPid`).
+    XGetInputFocus: ?*const fn (*Display, *c_ulong, *c_int) callconv(.c) c_int,
+    XQueryPointer: ?*const fn (*Display, c_ulong, *c_ulong, *c_ulong, *c_int, *c_int, *c_int, *c_int, *c_uint) callconv(.c) c_int,
+};
+
+/// XWindowAttributes from Xlib.h.
+pub const WindowAttributes = extern struct {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    depth: c_int,
+    visual: ?*anyopaque,
+    root: c_ulong,
+    class: c_int,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    colormap: c_ulong,
+    map_installed: c_int,
+    map_state: c_int,
+    all_event_masks: c_long,
+    your_event_mask: c_long,
+    do_not_propagate_mask: c_long,
+    override_redirect: c_int,
+    screen: ?*anyopaque,
 };
 
 const ErrorHandler = ?*const fn (*Display, *anyopaque) callconv(.c) c_int;
 
+/// Xlib's default error handler exits the process, and the handler is
+/// process-wide. Reads of windows that may have just closed (BadWindow) are
+/// expected here, so every X module installs an equivalent no-op handler
+/// when it opens its display and never restores the old one: a save and
+/// restore pair on one thread could put the default back while another
+/// thread (the overlay) relies on the no-op.
 fn ignoreXError(_: *Display, _: *anyopaque) callconv(.c) c_int {
     return 0;
 }
@@ -119,6 +161,11 @@ fn onWayland() bool {
     return waylandSession(envSlice("XDG_SESSION_TYPE"), envSlice("WAYLAND_DISPLAY"));
 }
 
+/// Whether this is a Wayland session (see `waylandSession`).
+pub fn isWayland() bool {
+    return onWayland();
+}
+
 /// Why `connect` failed, for `probe`.
 pub fn unavailableReason() []const u8 {
     if (std.c.getenv("DISPLAY") == null) {
@@ -147,6 +194,7 @@ fn display() ?*X {
         const f = dl.bind(Fns, &libs) orelse return null;
         state = .no_display;
         const dpy = f.XOpenDisplay(null) orelse return null;
+        _ = f.XSetErrorHandler(&ignoreXError);
         var a: c_int = 0;
         var b: c_int = 0;
         var c: c_int = 0;
@@ -201,6 +249,52 @@ fn prop32(x: *X, win: c_ulong, atom_name: [*:0]const u8) ?c_ulong {
     return @as([*]align(1) const c_ulong, @ptrCast(d))[0];
 }
 
+/// The pid of the X window that takes key input when no window manager
+/// names an active window: the input focus window, or under PointerRoot
+/// focus the top-level window under the pointer, walked up to the first
+/// window with _NET_WM_PID. A few round trips; null on Wayland or when no
+/// window says whose it is.
+pub fn focusPid() ?i64 {
+    if (onWayland()) return null;
+    const x = display() orelse return null;
+    const f = x.f;
+    const get_focus = f.XGetInputFocus orelse return null;
+    const query_pointer = f.XQueryPointer orelse return null;
+    const query_tree = f.XQueryTree orelse return null;
+    // Installed for good, never restored (see `ignoreXError`).
+    _ = f.XSetErrorHandler(&ignoreXError);
+    const root = f.XDefaultRootWindow(x.dpy);
+    var win: c_ulong = 0;
+    var revert: c_int = 0;
+    _ = get_focus(x.dpy, &win, &revert);
+    // None (0): keys go nowhere. PointerRoot (1): to the window under the
+    // pointer.
+    if (win == 0) return null;
+    if (win == 1 or win == root) {
+        var r: c_ulong = 0;
+        var child: c_ulong = 0;
+        var rx: c_int = 0;
+        var ry: c_int = 0;
+        var wx: c_int = 0;
+        var wy: c_int = 0;
+        var m: c_uint = 0;
+        if (query_pointer(x.dpy, root, &r, &child, &rx, &ry, &wx, &wy, &m) == 0 or child == 0) return null;
+        win = child;
+    }
+    var depth: usize = 0;
+    while (win != 0 and win != root and depth < 16) : (depth += 1) {
+        if (prop32(x, win, "_NET_WM_PID")) |pid| return @intCast(pid & 0x7fffffff);
+        var r: c_ulong = 0;
+        var parent: c_ulong = 0;
+        var kids: ?[*]c_ulong = null;
+        var count: c_uint = 0;
+        if (query_tree(x.dpy, win, &r, &parent, &kids, &count) == 0) return null;
+        if (kids) |k| _ = f.XFree(k);
+        win = parent;
+    }
+    return null;
+}
+
 /// The pid behind _NET_ACTIVE_WINDOW, read when AT-SPI shows no active
 /// window, to tell whether the focused window belongs to another app.
 pub fn activeWindow() Active {
@@ -209,20 +303,207 @@ pub fn activeWindow() Active {
     if (onWayland()) return .unknown;
     const x = display() orelse return .unknown;
     // _NET_ACTIVE_WINDOW can name a window that just closed. Reading its
-    // property then fails with BadWindow, and Xlib's default error handler
-    // exits the process. Both reads are round trips, so their errors are
-    // handled before the old handler is back.
-    const old = x.f.XSetErrorHandler(&ignoreXError);
-    defer _ = x.f.XSetErrorHandler(old);
+    // property then fails with BadWindow, which the no-op handler installed
+    // in `display` swallows (set again here in case the app replaced it).
+    _ = x.f.XSetErrorHandler(&ignoreXError);
     const win = prop32(x, x.f.XDefaultRootWindow(x.dpy), "_NET_ACTIVE_WINDOW") orelse return .unknown;
     if (win == 0) return .unknown;
     const pid = prop32(x, win, "_NET_WM_PID") orelse return .no_pid;
     return .{ .pid = @intCast(pid & 0x7fffffff) };
 }
 
+/// One mapped top-level X window of an app, in device pixels: the client
+/// area, and the frame a reparenting window manager draws around it (title
+/// bar and borders, from _NET_FRAME_EXTENTS; equal to `client` without one).
+/// GTK 3 reports a server-decorated window's AT-SPI extents with the frame.
+pub const PidWindow = struct { client: dom.Rect, frame: dom.Rect };
+
+/// The mapped top-level X windows whose _NET_WM_PID is `pid`, at most
+/// `out.len`. Reads _NET_CLIENT_LIST, or without a window manager the
+/// root's children and grandchildren.
+pub fn windowsOfPid(pid: i64, out: []PidWindow) []PidWindow {
+    if (onWayland() or pid <= 0) return out[0..0];
+    const x = display() orelse return out[0..0];
+    const f = x.f;
+    if (f.XQueryTree == null or f.XGetWindowAttributes == null or f.XTranslateCoordinates == null) return out[0..0];
+    // A listed window can close while it is read (BadWindow).
+    _ = f.XSetErrorHandler(&ignoreXError);
+    const root = f.XDefaultRootWindow(x.dpy);
+    var n: usize = 0;
+    var list: [256]c_ulong = undefined;
+    const clients = propWindows(x, root, "_NET_CLIENT_LIST", &list);
+    if (clients.len > 0) {
+        for (clients) |w| addPidWindow(x, root, w, pid, out, &n);
+        return out[0..n];
+    }
+    var kids: [256]c_ulong = undefined;
+    for (children(x, root, &kids)) |w| {
+        addPidWindow(x, root, w, pid, out, &n);
+        var grand: [8]c_ulong = undefined;
+        for (children(x, w, &grand)) |g| addPidWindow(x, root, g, pid, out, &n);
+    }
+    return out[0..n];
+}
+
+fn addPidWindow(x: *X, root: c_ulong, w: c_ulong, pid: i64, out: []PidWindow, n: *usize) void {
+    if (n.* >= out.len) return;
+    const p = prop32(x, w, "_NET_WM_PID") orelse return;
+    if (@as(i64, @intCast(p & 0x7fffffff)) != pid) return;
+    var a: WindowAttributes = undefined;
+    if (x.f.XGetWindowAttributes.?(x.dpy, w, &a) == 0) return;
+    // IsViewable is 2.
+    if (a.map_state != 2 or a.width <= 1 or a.height <= 1) return;
+    var rx: c_int = 0;
+    var ry: c_int = 0;
+    var child: c_ulong = 0;
+    if (x.f.XTranslateCoordinates.?(x.dpy, w, root, 0, 0, &rx, &ry, &child) == 0) return;
+    var ext: [4]c_ulong = undefined;
+    const gtk = propLongs(x, w, "_GTK_FRAME_EXTENTS", &ext) == 4;
+    var frame: [4]c_ulong = undefined;
+    const wm = propLongs(x, w, "_NET_FRAME_EXTENTS", &frame) == 4;
+    out[n.*] = pidWindow(.{ .x = rx, .y = ry, .w = a.width, .h = a.height }, if (gtk) ext else null, if (wm) frame else null);
+    n.* += 1;
+}
+
+/// A window at `r` (the X window): GTK windows with client-side decorations
+/// draw their shadow inside it, `gtk` (_GTK_FRAME_EXTENTS: left, right, top,
+/// bottom) says how much; a window manager's frame `wm` (_NET_FRAME_EXTENTS,
+/// same order) lies outside it.
+fn pidWindow(r: dom.Rect, gtk: ?[4]c_ulong, wm: ?[4]c_ulong) PidWindow {
+    var client = r;
+    if (gtk) |e| {
+        const l: i32 = @intCast(@min(e[0], 512));
+        const rt: i32 = @intCast(@min(e[1], 512));
+        const t: i32 = @intCast(@min(e[2], 512));
+        const b: i32 = @intCast(@min(e[3], 512));
+        if (l + rt < r.w and t + b < r.h) client = .{ .x = r.x + l, .y = r.y + t, .w = r.w - l - rt, .h = r.h - t - b };
+    }
+    var frame = client;
+    if (wm) |e| {
+        const l: i32 = @intCast(@min(e[0], 512));
+        const rt: i32 = @intCast(@min(e[1], 512));
+        const t: i32 = @intCast(@min(e[2], 512));
+        const b: i32 = @intCast(@min(e[3], 512));
+        frame = .{ .x = client.x - l, .y = client.y - t, .w = client.w + l + rt, .h = client.h + t + b };
+    }
+    return .{ .client = client, .frame = frame };
+}
+
+/// The window scale GTK takes from XSETTINGS (Gdk/WindowScalingFactor,
+/// 1 to 4), which Xfce, Cinnamon, MATE and GNOME on Xorg set instead of
+/// GDK_SCALE. Null when no settings manager runs or it sets no factor.
+pub fn xsettingsScale() ?u8 {
+    if (onWayland()) return null;
+    const x = display() orelse return null;
+    const owner_of = x.f.XGetSelectionOwner orelse return null;
+    _ = x.f.XSetErrorHandler(&ignoreXError);
+    var name: [32]u8 = undefined;
+    const sel = std.fmt.bufPrint(&name, "_XSETTINGS_S{d}\x00", .{x.f.XDefaultScreen(x.dpy)}) catch return null;
+    const sel_atom = x.f.XInternAtom(x.dpy, @ptrCast(sel.ptr), 1);
+    if (sel_atom == 0) return null;
+    const owner = owner_of(x.dpy, sel_atom);
+    if (owner == 0) return null;
+    const atom = x.f.XInternAtom(x.dpy, "_XSETTINGS_SETTINGS", 1);
+    if (atom == 0) return null;
+    var kind: c_ulong = 0;
+    var format: c_int = 0;
+    var n: c_ulong = 0;
+    var after: c_ulong = 0;
+    var data: ?[*]u8 = null;
+    // Up to 64 KiB (the length is in 32-bit units); AnyPropertyType is 0.
+    if (x.f.XGetWindowProperty(x.dpy, owner, atom, 0, 16384, 0, 0, &kind, &format, &n, &after, &data) != 0) return null;
+    const d = data orelse return null;
+    defer _ = x.f.XFree(d);
+    if (format != 8) return null;
+    const v = xsettingsInt(d[0..n], "Gdk/WindowScalingFactor") orelse return null;
+    return if (v >= 1 and v <= 4) @intCast(v) else null;
+}
+
+/// The integer setting `name` in an _XSETTINGS_SETTINGS blob, or null.
+fn xsettingsInt(data: []const u8, name: []const u8) ?i32 {
+    if (data.len < 12) return null;
+    const endian: std.builtin.Endian = if (data[0] == 0) .little else .big;
+    const count = std.mem.readInt(u32, data[8..12], endian);
+    var at: usize = 12;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        if (at + 4 > data.len) return null;
+        const kind = data[at];
+        const name_len: usize = std.mem.readInt(u16, data[at + 2 ..][0..2], endian);
+        at += 4;
+        const name_end = at + name_len;
+        if (name_end > data.len) return null;
+        const this = data[at..name_end];
+        // The name is padded to 4 bytes; then the last-change serial.
+        at = std.mem.alignForward(usize, name_end, 4) + 4;
+        switch (kind) {
+            0 => {
+                if (at + 4 > data.len) return null;
+                const v = std.mem.readInt(i32, data[at..][0..4], endian);
+                if (std.mem.eql(u8, this, name)) return v;
+                at += 4;
+            },
+            1 => {
+                if (at + 4 > data.len) return null;
+                const len: usize = std.mem.readInt(u32, data[at..][0..4], endian);
+                at = std.mem.alignForward(usize, at + 4 + len, 4);
+            },
+            2 => at += 8,
+            else => return null,
+        }
+    }
+    return null;
+}
+
+/// Up to `out.len` values of a 32-bit property; returns how many were read.
+fn propLongs(x: *X, win: c_ulong, atom_name: [*:0]const u8, out: []c_ulong) usize {
+    const atom = x.f.XInternAtom(x.dpy, atom_name, 1);
+    if (atom == 0) return 0;
+    var kind: c_ulong = 0;
+    var format: c_int = 0;
+    var n: c_ulong = 0;
+    var after: c_ulong = 0;
+    var data: ?[*]u8 = null;
+    if (x.f.XGetWindowProperty(x.dpy, win, atom, 0, @intCast(out.len), 0, 0, &kind, &format, &n, &after, &data) != 0) return 0;
+    const d = data orelse return 0;
+    defer _ = x.f.XFree(d);
+    if (format != 32) return 0;
+    const m = @min(n, out.len);
+    const src = @as([*]align(1) const c_ulong, @ptrCast(d));
+    for (0..m) |i| out[i] = src[i];
+    return m;
+}
+
+/// The children of `w`, at most `out.len`.
+fn children(x: *X, w: c_ulong, out: []c_ulong) []c_ulong {
+    var root: c_ulong = 0;
+    var parent: c_ulong = 0;
+    var kids: ?[*]c_ulong = null;
+    var count: c_uint = 0;
+    if (x.f.XQueryTree.?(x.dpy, w, &root, &parent, &kids, &count) == 0) return out[0..0];
+    const k = kids orelse return out[0..0];
+    defer _ = x.f.XFree(k);
+    const m = @min(count, out.len);
+    @memcpy(out[0..m], k[0..m]);
+    return out[0..m];
+}
+
+/// A WINDOW-array property such as _NET_CLIENT_LIST, at most `out.len`.
+fn propWindows(x: *X, win: c_ulong, atom_name: [*:0]const u8, out: []c_ulong) []c_ulong {
+    return out[0..propLongs(x, win, atom_name, out)];
+}
+
 pub fn input(ev: backend.InputEvent) backend.Error!void {
     const x = try connect();
     defer _ = x.f.XSync(x.dpy, 0);
+    // Takeover: the user's motion queued before this move is judged where
+    // the pointer was; after it, the pointer is where Vouy left it.
+    const end = pointerEnd(ev);
+    if (end != null) takeoverAnchor(null);
+    defer if (end) |p| {
+        _ = x.f.XSync(x.dpy, 0);
+        takeoverAnchor(p);
+    };
     switch (ev) {
         .move => |m| motion(x, m.x, m.y),
         .click => |c| {
@@ -262,6 +543,17 @@ pub fn input(ev: backend.InputEvent) backend.Error!void {
             try typeText(x, t);
         },
     }
+}
+
+/// Where a pointer event leaves the pointer; null for keys and text.
+fn pointerEnd(ev: backend.InputEvent) ?[2]c_int {
+    return switch (ev) {
+        .move => |m| .{ m.x, m.y },
+        .click => |c| .{ c.x, c.y },
+        .drag => |d| .{ d.to_x, d.to_y },
+        .scroll => |sc| .{ sc.x, sc.y },
+        .key, .text => null,
+    };
 }
 
 /// Step `i` of `n` from `a` to `b`, in i64 so far-apart points cannot overflow.
@@ -530,7 +822,7 @@ fn keysymForName(x: *X, name: []const u8) ?KeySym {
     return if (s == no_symbol) null else s;
 }
 
-fn namedKeysym(name: []const u8) ?KeySym {
+pub fn namedKeysym(name: []const u8) ?KeySym {
     const table = [_]struct { []const u8, KeySym }{
         .{ "enter", 0xff0d },  .{ "return", 0xff0d },   .{ "tab", 0xff09 },
         .{ "escape", 0xff1b }, .{ "esc", 0xff1b },      .{ "backspace", 0xff08 },
@@ -631,4 +923,473 @@ test "XkbStateRec layout" {
     try std.testing.expectEqual(@as(usize, 18), @sizeOf(XkbState));
     try std.testing.expectEqual(@as(usize, 9), @offsetOf(XkbState, "locked_mods"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(XkbState, "ptr_buttons"));
+}
+
+// ---------------------------------------------------------------------------
+// Takeover: the user's own keyboard and pointer, told apart from Vouy's XTest
+// input. XInput 2 raw events on the root window (a second display, so the
+// input display never queues events) carry the slave device that produced
+// them; XTest input comes from the "XTEST" slave devices and is skipped.
+
+const XIEventMask = extern struct { deviceid: c_int, mask_len: c_int, mask: [*]u8 };
+const XIDeviceInfo = extern struct {
+    deviceid: c_int,
+    name: ?[*:0]const u8,
+    use: c_int,
+    attachment: c_int,
+    enabled: c_int,
+    num_classes: c_int,
+    classes: ?*anyopaque,
+};
+/// XGenericEventCookie, inside the 24-long XEvent union.
+const Cookie = extern struct {
+    type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: ?*Display,
+    extension: c_int,
+    evtype: c_int,
+    cookie: c_uint,
+    data: ?*anyopaque,
+};
+/// The head of XIRawEvent, up to `sourceid`.
+const RawEvent = extern struct {
+    type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: ?*Display,
+    extension: c_int,
+    evtype: c_int,
+    time: c_ulong,
+    deviceid: c_int,
+    sourceid: c_int,
+    detail: c_int,
+};
+
+const XiFns = struct {
+    XOpenDisplay: *const fn (?[*:0]const u8) callconv(.c) ?*Display,
+    XCloseDisplay: *const fn (*Display) callconv(.c) c_int,
+    XConnectionNumber: *const fn (*Display) callconv(.c) c_int,
+    XDefaultRootWindow: *const fn (*Display) callconv(.c) c_ulong,
+    XQueryExtension: *const fn (*Display, [*:0]const u8, *c_int, *c_int, *c_int) callconv(.c) c_int,
+    XPending: *const fn (*Display) callconv(.c) c_int,
+    XNextEvent: *const fn (*Display, *[24]c_long) callconv(.c) c_int,
+    XGetEventData: *const fn (*Display, *Cookie) callconv(.c) c_int,
+    XFreeEventData: *const fn (*Display, *Cookie) callconv(.c) void,
+    XFlush: *const fn (*Display) callconv(.c) c_int,
+    XQueryPointer: *const fn (*Display, c_ulong, *c_ulong, *c_ulong, *c_int, *c_int, *c_int, *c_int, *c_uint) callconv(.c) c_int,
+    XIQueryVersion: *const fn (*Display, *c_int, *c_int) callconv(.c) c_int,
+    XISelectEvents: *const fn (*Display, c_ulong, [*]XIEventMask, c_int) callconv(.c) c_int,
+    XIQueryDevice: *const fn (*Display, c_int, *c_int) callconv(.c) ?[*]XIDeviceInfo,
+    XIFreeDeviceInfo: *const fn ([*]XIDeviceInfo) callconv(.c) void,
+    XSync: *const fn (*Display, c_int) callconv(.c) c_int,
+    XSetErrorHandler: *const fn (ErrorHandler) callconv(.c) ErrorHandler,
+};
+
+const xi_raw_key_press = 13;
+const xi_raw_button_press = 15;
+const xi_raw_motion = 17;
+const xi_raw_touch_begin = 22;
+const xi_hierarchy_changed = 11;
+/// A pointer move counts once it is this far from the last counted place.
+const move_px = 12;
+/// While input arrives, the pump thread reads it at most this often, so a
+/// 1000 Hz mouse wakes it 50 times a second and costs one pointer query
+/// per batch.
+const pump_batch_ns: u64 = 20 * std.time.ns_per_ms;
+
+/// The server sends raw events to an XI 2.0 client only while no device is
+/// grabbed, so a 2.0 client misses every drag (the implicit grab of a held
+/// button), open menus and window moves. From 2.1 on they always arrive.
+fn xiVersionUsable(major: c_int, minor: c_int) bool {
+    return major > 2 or (major == 2 and minor >= 1);
+}
+
+const Takeover = struct {
+    f: XiFns,
+    dpy: *Display,
+    root: c_ulong,
+    opcode: c_int,
+    /// Held for every use of `dpy`: by the pump thread and the engine.
+    mu: std.c.pthread_mutex_t = .{},
+    /// False once the connection is gone; `dpy` is not touched again.
+    alive: bool = true,
+    /// Slave device ids of the XTest devices; their events are Vouy's.
+    xtest: [8]c_int = @splat(-1),
+    count: u64 = 0,
+    /// Where the pointer was at the last counted move, or where Vouy's own
+    /// input left it.
+    anchor: ?[2]c_int = null,
+    /// Raw motion read since the pointer was last queried, Vouy's and the
+    /// user's. The pointer is queried once per batch (`settle`).
+    xtest_moved: bool = false,
+    user_moved: bool = false,
+    /// Every raw event read, Vouy's included, and the XI version the server
+    /// agreed to (for the live test).
+    raw_seen: u64 = 0,
+    version: [2]c_int = .{ 0, 0 },
+
+    fn lock(t: *Takeover) void {
+        _ = std.c.pthread_mutex_lock(&t.mu);
+    }
+
+    fn unlock(t: *Takeover) void {
+        _ = std.c.pthread_mutex_unlock(&t.mu);
+    }
+
+    fn isXtest(t: *const Takeover, id: c_int) bool {
+        for (t.xtest) |x| if (x == id) return true;
+        return false;
+    }
+
+    fn learnDevices(t: *Takeover) void {
+        t.xtest = @splat(-1);
+        var n: c_int = 0;
+        // XIAllDevices is 0.
+        const list = t.f.XIQueryDevice(t.dpy, 0, &n) orelse return;
+        defer t.f.XIFreeDeviceInfo(list);
+        var k: usize = 0;
+        for (list[0..@intCast(@max(n, 0))]) |d| {
+            const name = std.mem.span(d.name orelse continue);
+            if (std.mem.indexOf(u8, name, "XTEST") == null or k >= t.xtest.len) continue;
+            t.xtest[k] = d.deviceid;
+            k += 1;
+        }
+    }
+
+    /// Counts one raw event; returns true when it counted. Motion is only
+    /// noted here and settled against the pointer after the batch.
+    fn note(t: *Takeover, evtype: c_int, sourceid: c_int) bool {
+        t.raw_seen +%= 1;
+        if (evtype == xi_raw_motion) {
+            if (t.isXtest(sourceid)) t.xtest_moved = true else t.user_moved = true;
+            return false;
+        }
+        if (t.isXtest(sourceid)) return false;
+        switch (evtype) {
+            xi_raw_key_press, xi_raw_button_press, xi_raw_touch_begin => {
+                t.count +%= 1;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Settles the motion noted since the last query, the pointer now at
+    /// `pos`. When Vouy moved the pointer, that place is the new anchor and
+    /// nothing counts (user motion in the same batch cannot be told apart
+    /// and is dropped); otherwise a user move counts at `move_px` from the
+    /// anchor. Returns true when it counted.
+    fn settle(t: *Takeover, pos: ?[2]c_int) bool {
+        defer {
+            t.xtest_moved = false;
+            t.user_moved = false;
+        }
+        const p = pos orelse return false;
+        if (t.xtest_moved) {
+            t.anchor = p;
+            return false;
+        }
+        return t.user_moved and t.moved(p[0], p[1]);
+    }
+
+    fn moved(t: *Takeover, x: c_int, y: c_int) bool {
+        const a = t.anchor orelse {
+            t.anchor = .{ x, y };
+            return false;
+        };
+        const dx = @abs(@as(i64, x) - a[0]);
+        const dy = @abs(@as(i64, y) - a[1]);
+        if (dx * dx + dy * dy < move_px * move_px) return false;
+        t.anchor = .{ x, y };
+        t.count +%= 1;
+        return true;
+    }
+
+    fn pointer(t: *Takeover) ?[2]c_int {
+        var rr: c_ulong = 0;
+        var cw: c_ulong = 0;
+        var rx: c_int = 0;
+        var ry: c_int = 0;
+        var wx: c_int = 0;
+        var wy: c_int = 0;
+        var m: c_uint = 0;
+        if (t.f.XQueryPointer(t.dpy, t.root, &rr, &cw, &rx, &ry, &wx, &wy, &m) == 0) return null;
+        return .{ rx, ry };
+    }
+
+    /// Reads every queued event, querying the pointer once per round that
+    /// saw motion. Holds `mu`. Ends with Xlib's queue empty (the query's
+    /// reply can pull more events in, so it loops), so the pump's `poll`
+    /// wakes for whatever comes next.
+    fn drain(t: *Takeover) void {
+        if (!t.alive) return;
+        var rounds: usize = 0;
+        while (rounds < 64) : (rounds += 1) {
+            while (t.f.XPending(t.dpy) > 0) {
+                var ev: [24]c_long = undefined;
+                _ = t.f.XNextEvent(t.dpy, &ev);
+                const c: *Cookie = @ptrCast(&ev);
+                // GenericEvent is 35.
+                if (c.type != 35 or c.extension != t.opcode) continue;
+                if (t.f.XGetEventData(t.dpy, c) == 0) continue;
+                defer t.f.XFreeEventData(t.dpy, c);
+                if (c.evtype == xi_hierarchy_changed) {
+                    t.learnDevices();
+                    continue;
+                }
+                const raw: *const RawEvent = @ptrCast(@alignCast(c.data orelse continue));
+                _ = t.note(c.evtype, raw.sourceid);
+            }
+            if (!t.xtest_moved and !t.user_moved) return;
+            _ = t.settle(t.pointer());
+        }
+    }
+
+    /// The pump thread: reads raw events as they arrive, so the server never
+    /// holds a backlog for this connection while no Glide call runs and
+    /// `userInputs` only reads what came since the last batch.
+    fn pump(t: *Takeover) void {
+        const fd = t.f.XConnectionNumber(t.dpy);
+        while (true) {
+            t.lock();
+            t.drain();
+            t.unlock();
+            var fds = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+            // The timeout only backs up the empty-queue rule of `drain`.
+            const r = std.c.poll(&fds, 1, 1000);
+            if (r > 0 and fds[0].revents & (std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL) != 0) {
+                // The X server is gone; reading would call Xlib's I/O error
+                // handler.
+                t.lock();
+                t.alive = false;
+                t.unlock();
+                return;
+            }
+            if (r > 0) sleepNs(pump_batch_ns);
+        }
+    }
+};
+
+var takeover_state: enum { untried, ok, missing } = .untried;
+var takeover: Takeover = undefined;
+
+fn takeoverOpen() ?*Takeover {
+    switch (takeover_state) {
+        .ok => return &takeover,
+        .missing => return null,
+        .untried => {},
+    }
+    takeover_state = .missing;
+    if (onWayland() or std.c.getenv("DISPLAY") == null) return null;
+    var libs: [2]std.DynLib = undefined;
+    libs[0] = dl.open(&.{ "libX11.so.6", "libX11.so" }) orelse return null;
+    libs[1] = dl.open(&.{ "libXi.so.6", "libXi.so" }) orelse return null;
+    const f = dl.bind(XiFns, &libs) orelse return null;
+    const dpy = f.XOpenDisplay(null) orelse return null;
+    _ = f.XSetErrorHandler(&ignoreXError);
+    var opcode: c_int = 0;
+    var ev: c_int = 0;
+    var er: c_int = 0;
+    // 2.2 also names the raw touch events selected below.
+    var major: c_int = 2;
+    var minor: c_int = 2;
+    if (f.XQueryExtension(dpy, "XInputExtension", &opcode, &ev, &er) == 0 or
+        f.XIQueryVersion(dpy, &major, &minor) != 0 or !xiVersionUsable(major, minor))
+    {
+        _ = f.XCloseDisplay(dpy);
+        return null;
+    }
+    const root = f.XDefaultRootWindow(dpy);
+    var raw = [4]u8{ 0, 0, 0, 0 };
+    for ([_]u5{ xi_raw_key_press, xi_raw_button_press, xi_raw_motion, xi_raw_touch_begin }) |b| raw[b / 8] |= @as(u8, 1) << @intCast(b % 8);
+    var hier = [4]u8{ 0, 0, 0, 0 };
+    hier[xi_hierarchy_changed / 8] |= @as(u8, 1) << @intCast(xi_hierarchy_changed % 8);
+    // Raw events on XIAllMasterDevices (1): one per input, the slave in
+    // sourceid. Device changes only on XIAllDevices (0).
+    var mask = [2]XIEventMask{
+        .{ .deviceid = 1, .mask_len = raw.len, .mask = &raw },
+        .{ .deviceid = 0, .mask_len = hier.len, .mask = &hier },
+    };
+    _ = f.XISelectEvents(dpy, root, &mask, 2);
+    _ = f.XSync(dpy, 0);
+    takeover = .{ .f = f, .dpy = dpy, .root = root, .opcode = opcode, .version = .{ major, minor } };
+    takeover.learnDevices();
+    takeover_state = .ok;
+    // Without the thread, events are read on demand by `userInputs`. The
+    // default stack: glibc refuses a small one (EINVAL) when the process's
+    // static TLS is large, and pages are only touched as used.
+    if (std.Thread.spawn(.{}, Takeover.pump, .{&takeover})) |th| th.detach() else |_| {}
+    return &takeover;
+}
+
+/// Before (`at` null) and after one of Vouy's pointer events: reads what
+/// the user did so far, then anchors the move threshold where Vouy left the
+/// pointer, so later user motion is measured from there.
+fn takeoverAnchor(at: ?[2]c_int) void {
+    if (takeover_state != .ok) return;
+    const t = &takeover;
+    t.lock();
+    defer t.unlock();
+    t.drain();
+    if (at) |p| t.anchor = p;
+}
+
+/// The count of the user's key presses, button presses and pointer moves of
+/// `move_px` or more, never Vouy's own XTest input. Null when unknown
+/// (Wayland, no XInput 2.1).
+pub fn userInputs() ?u64 {
+    const t = takeoverOpen() orelse return null;
+    t.lock();
+    defer t.unlock();
+    if (!t.alive) return null;
+    t.drain();
+    return t.count;
+}
+
+// XI 2.0 clients get no raw events while any client holds a pointer grab;
+// the counter asks for 2.2, so Vouy's own XTest moves under a grab must
+// still reach it (and still not count).
+test "live: raw events reach the takeover counter during a pointer grab" {
+    if (std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    const x = connect() catch return error.SkipZigTest;
+    const base = userInputs() orelse return error.NoXInput2;
+    try std.testing.expect(xiVersionUsable(takeover.version[0], takeover.version[1]));
+    var lib = dl.open(&.{ "libX11.so.6", "libX11.so" }) orelse return error.NoX11;
+    const Grab = *const fn (*Display, c_ulong, c_int, c_uint, c_int, c_int, c_ulong, c_ulong, c_ulong) callconv(.c) c_int;
+    const grab = lib.lookup(Grab, "XGrabPointer") orelse return error.NoX11;
+    const ungrab = lib.lookup(*const fn (*Display, c_ulong) callconv(.c) c_int, "XUngrabPointer") orelse return error.NoX11;
+    // An active grab by the input connection (GrabModeAsync 1, no events,
+    // CurrentTime 0); GrabSuccess is 0.
+    try std.testing.expectEqual(@as(c_int, 0), grab(x.dpy, x.f.XDefaultRootWindow(x.dpy), 0, 0, 1, 1, 0, 0, 0));
+    defer {
+        _ = ungrab(x.dpy, 0);
+        _ = x.f.XSync(x.dpy, 0);
+    }
+    _ = x.f.XSync(x.dpy, 0);
+    takeover.lock();
+    const seen = takeover.raw_seen;
+    takeover.unlock();
+    try input(.{ .move = .{ .x = 40, .y = 40 } });
+    try input(.{ .move = .{ .x = 300, .y = 260 } });
+    sleepNs(100 * std.time.ns_per_ms);
+    const after = userInputs().?;
+    takeover.lock();
+    const seen_after = takeover.raw_seen;
+    const anchor = takeover.anchor;
+    takeover.unlock();
+    std.debug.print("\ntakeover under a grab: XI {d}.{d}, raw events {d} -> {d}, count {d} -> {d}\n", .{ takeover.version[0], takeover.version[1], seen, seen_after, base, after });
+    try std.testing.expect(seen_after > seen);
+    try std.testing.expectEqual(base, after);
+    try std.testing.expectEqual(@as(?[2]c_int, .{ 300, 260 }), anchor);
+}
+
+test "takeover skips XTest devices and small moves" {
+    var t: Takeover = .{ .f = undefined, .dpy = undefined, .root = 0, .opcode = 0 };
+    t.xtest = .{ 4, 5, -1, -1, -1, -1, -1, -1 };
+    try std.testing.expect(!t.note(xi_raw_key_press, 4));
+    try std.testing.expect(!t.note(xi_raw_button_press, 5));
+    try std.testing.expect(t.note(xi_raw_key_press, 9));
+    try std.testing.expect(t.note(xi_raw_button_press, 10));
+    try std.testing.expectEqual(@as(u64, 2), t.count);
+    try std.testing.expect(!t.moved(100, 100));
+    try std.testing.expect(!t.moved(105, 105));
+    try std.testing.expect(t.moved(110, 110));
+    try std.testing.expectEqual(@as(u64, 3), t.count);
+    // XIRawEvent on 64-bit: sourceid after time (8) and deviceid (4).
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(RawEvent, "deviceid"));
+    try std.testing.expectEqual(@as(usize, 52), @offsetOf(RawEvent, "sourceid"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(Cookie, "cookie"));
+}
+
+test "takeover motion is settled once per batch and re-anchored by Vouy's moves" {
+    var t: Takeover = .{ .f = undefined, .dpy = undefined, .root = 0, .opcode = 0 };
+    t.xtest = .{ 4, 5, -1, -1, -1, -1, -1, -1 };
+    t.anchor = .{ 100, 100 };
+    // Motion is never counted or queried per event.
+    try std.testing.expect(!t.note(xi_raw_motion, 9));
+    try std.testing.expect(!t.note(xi_raw_motion, 9));
+    try std.testing.expect(t.user_moved and !t.xtest_moved);
+    // Vouy's XTest move to (600, 500), with the user's 1 px of jitter in the
+    // same batch: the anchor follows the pointer and nothing counts.
+    _ = t.note(xi_raw_motion, 4);
+    try std.testing.expect(!t.settle(.{ 601, 500 }));
+    try std.testing.expectEqual(@as(?[2]c_int, .{ 601, 500 }), t.anchor);
+    try std.testing.expect(!t.user_moved and !t.xtest_moved);
+    // Jitter after the move is measured from where Vouy left the pointer.
+    _ = t.note(xi_raw_motion, 9);
+    try std.testing.expect(!t.settle(.{ 603, 501 }));
+    try std.testing.expectEqual(@as(u64, 0), t.count);
+    // A real move counts once.
+    _ = t.note(xi_raw_motion, 9);
+    try std.testing.expect(t.settle(.{ 640, 520 }));
+    try std.testing.expectEqual(@as(u64, 1), t.count);
+    // No motion noted: a query result changes nothing.
+    try std.testing.expect(!t.settle(.{ 900, 900 }));
+    // A failed query drops the batch.
+    _ = t.note(xi_raw_motion, 9);
+    try std.testing.expect(!t.settle(null));
+    try std.testing.expect(!t.user_moved);
+    try std.testing.expectEqual(@as(u64, 1), t.count);
+}
+
+test "takeover needs XI 2.1 for raw events during grabs" {
+    try std.testing.expect(!xiVersionUsable(2, 0));
+    try std.testing.expect(xiVersionUsable(2, 1));
+    try std.testing.expect(xiVersionUsable(2, 2));
+    try std.testing.expect(xiVersionUsable(3, 0));
+    try std.testing.expect(!xiVersionUsable(1, 5));
+}
+
+test "pointer events say where they leave the pointer" {
+    try std.testing.expectEqual(@as(?[2]c_int, .{ 3, 4 }), pointerEnd(.{ .move = .{ .x = 3, .y = 4 } }));
+    try std.testing.expectEqual(@as(?[2]c_int, .{ 9, 8 }), pointerEnd(.{ .drag = .{ .x = 1, .y = 2, .to_x = 9, .to_y = 8 } }));
+    try std.testing.expectEqual(@as(?[2]c_int, .{ 5, 6 }), pointerEnd(.{ .scroll = .{ .x = 5, .y = 6, .dy = -1 } }));
+    try std.testing.expectEqual(@as(?[2]c_int, null), pointerEnd(.{ .text = "hi" }));
+}
+
+test "window frames from _NET_FRAME_EXTENTS and _GTK_FRAME_EXTENTS" {
+    // A server-decorated window: 4 px borders, a 60 px title bar.
+    const w = pidWindow(.{ .x = 8, .y = 68, .w = 1600, .h = 1200 }, null, .{ 4, 4, 60, 4 });
+    try std.testing.expectEqual(dom.Rect{ .x = 8, .y = 68, .w = 1600, .h = 1200 }, w.client);
+    try std.testing.expectEqual(dom.Rect{ .x = 4, .y = 8, .w = 1608, .h = 1264 }, w.frame);
+    // A client-side-decorated GTK window: the shadow comes off, no frame.
+    const g = pidWindow(.{ .x = 0, .y = 0, .w = 1000, .h = 800 }, .{ 20, 20, 10, 30 }, null);
+    try std.testing.expectEqual(dom.Rect{ .x = 20, .y = 10, .w = 960, .h = 760 }, g.client);
+    try std.testing.expectEqual(g.client, g.frame);
+}
+
+test "XSETTINGS integer settings in both byte orders" {
+    inline for (.{ std.builtin.Endian.little, std.builtin.Endian.big }) |e| {
+        var buf: [128]u8 = @splat(0);
+        var at: usize = 0;
+        buf[0] = if (e == .little) 0 else 1;
+        std.mem.writeInt(u32, buf[8..12], 3, e);
+        at = 12;
+        // A string setting "Net/ThemeName" = "Adwaita".
+        buf[at] = 1;
+        std.mem.writeInt(u16, buf[at + 2 ..][0..2], 13, e);
+        @memcpy(buf[at + 4 ..][0..13], "Net/ThemeName");
+        at = std.mem.alignForward(usize, at + 4 + 13, 4) + 4;
+        std.mem.writeInt(u32, buf[at..][0..4], 7, e);
+        @memcpy(buf[at + 4 ..][0..7], "Adwaita");
+        at = std.mem.alignForward(usize, at + 4 + 7, 4);
+        // A colour setting.
+        buf[at] = 2;
+        std.mem.writeInt(u16, buf[at + 2 ..][0..2], 4, e);
+        @memcpy(buf[at + 4 ..][0..4], "Clr/");
+        at = at + 8 + 4 + 8;
+        // The integer.
+        const name = "Gdk/WindowScalingFactor";
+        buf[at] = 0;
+        std.mem.writeInt(u16, buf[at + 2 ..][0..2], name.len, e);
+        @memcpy(buf[at + 4 ..][0..name.len], name);
+        at = std.mem.alignForward(usize, at + 4 + name.len, 4) + 4;
+        std.mem.writeInt(i32, buf[at..][0..4], 2, e);
+        at += 4;
+        try std.testing.expectEqual(@as(?i32, 2), xsettingsInt(buf[0..at], name));
+        try std.testing.expectEqual(@as(?i32, null), xsettingsInt(buf[0..at], "Gdk/UnscaledDPI"));
+        // Cut short: no read past the end.
+        try std.testing.expectEqual(@as(?i32, null), xsettingsInt(buf[0 .. at - 2], name));
+    }
 }

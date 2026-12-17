@@ -17,7 +17,7 @@ pub const max_steps = 32;
 pub const max_repeat = 3;
 /// Ops a batch may contain. `config` and nested `batch` are not allowed, so a
 /// model cannot turn off confirmations from inside a plan.
-pub const batch_ops = [_][]const u8{ "act", "input", "do", "find", "snapshot", "classify", "probe" };
+pub const batch_ops = [_][]const u8{ "act", "input", "do", "find", "snapshot", "classify", "probe", "settle" };
 
 pub const InputKind = enum { click, move, drag, scroll, key, text };
 
@@ -143,6 +143,8 @@ pub fn validate(arena: std.mem.Allocator, steps: ?Value, snap: ?*const dom.Snaps
     var seen: std.AutoHashMapUnmanaged(u64, u8) = .empty;
     for (items, 1..) |step, n| {
         if (try checkStep(arena, step, snap)) |why| return try std.fmt.allocPrint(arena, "step {d}: {s}", .{ n, why });
+        // A plain wait between distinct actions repeats by design.
+        if (std.mem.eql(u8, getStr(&step.object, "op").?, "settle")) continue;
         const gop = try seen.getOrPut(arena, stepHash(step));
         gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
         if (gop.value_ptr.* > max_repeat)
@@ -158,6 +160,20 @@ fn checkStep(arena: std.mem.Allocator, step: Value, snap: ?*const dom.Snapshot) 
     for (batch_ops) |k| {
         if (std.mem.eql(u8, k, op)) break;
     } else return try std.fmt.allocPrint(arena, "op \"{s}\" is not allowed in a batch", .{dom.truncateUtf8(op, 32)});
+
+    // Fields any step may carry are checked here too, so a bad one fails
+    // the whole batch before an earlier step acts.
+    const eql = std.mem.eql;
+    if (eql(u8, op, "act") or eql(u8, op, "input") or eql(u8, op, "do")) {
+        if (checkSettle(o)) |why| return why;
+        if (checkMode(o)) |why| return why;
+    }
+    if (eql(u8, op, "do") or eql(u8, op, "find") or eql(u8, op, "snapshot")) {
+        if (checkOcr(o)) |why| return why;
+    }
+    if (eql(u8, op, "settle")) {
+        if (checkTiming(o)) |why| return why;
+    }
 
     if (std.mem.eql(u8, op, "act")) {
         const id = parseId(o.get("id") orelse return "act needs an id") orelse return "id must look like \"e5\"";
@@ -198,6 +214,47 @@ fn checkStep(arena: std.mem.Allocator, step: Value, snap: ?*const dom.Snapshot) 
     } else if (std.mem.eql(u8, op, "classify")) {
         if (getStr(o, "text") == null) return "classify needs text";
     }
+    return null;
+}
+
+/// The settle timing fields, when present, must be numbers.
+pub fn checkTiming(o: *const Object) ?[]const u8 {
+    inline for (.{ "timeout_ms", "quiet_ms", "idle_ms" }) |name| {
+        if (o.get(name) != null and getNum(o, name) == null) return name ++ " must be a number";
+    }
+    return null;
+}
+
+/// `"settle"`: true (timing fields beside it), false, null or an object
+/// holding the timing fields.
+fn checkSettle(o: *const Object) ?[]const u8 {
+    const v = o.get("settle") orelse return null;
+    return switch (v) {
+        .null => null,
+        .bool => |b| if (b) checkTiming(o) else null,
+        .object => |*m| checkTiming(m),
+        else => "settle must be true, false or an object",
+    };
+}
+
+/// `"ocr"`: "auto", "on", "off" (or empty, or null).
+fn checkOcr(o: *const Object) ?[]const u8 {
+    const v = o.get("ocr") orelse return null;
+    switch (v) {
+        .null => return null,
+        .string => |s| if (s.len == 0 or std.meta.stringToEnum(enum { off, auto, on }, s) != null) return null,
+        else => {},
+    }
+    return "ocr must be \"auto\", \"on\" or \"off\"";
+}
+
+/// `"ghost"` and `"live"` must be booleans: a mistyped ghost must not turn
+/// into real input that moves the user's pointer.
+pub fn checkMode(o: *const Object) ?[]const u8 {
+    inline for (.{ "ghost", "live" }) |k| if (o.get(k)) |v| {
+        if (v != .bool and v != .null) return k ++ " must be true or false";
+    };
+    if (getBool(o, "ghost") and getBool(o, "live")) return "live and ghost cannot both be set";
     return null;
 }
 
@@ -307,6 +364,24 @@ test "batch validation" {
     const press = "{\"op\":\"act\",\"id\":\"e1\",\"action\":\"press\"}";
     try expectError("[" ++ press ++ "," ++ press ++ "," ++ press ++ "," ++ press ++ "]", &s, "step 4 repeats");
     try testing.expect((try check("[" ++ press ++ "," ++ press ++ "," ++ press ++ "]", &s)) == null);
+    // New fields are checked before anything runs.
+    try expectError("[" ++ press ++ ",{\"op\":\"act\",\"id\":\"e1\",\"action\":\"press\",\"settle\":\"yes\"}]", &s, "step 2: settle must be true, false or an object");
+    try expectError("[{\"op\":\"act\",\"id\":\"e1\",\"action\":\"press\",\"settle\":{\"idle_ms\":\"x\"}}]", &s, "idle_ms must be a number");
+    try expectError("[{\"op\":\"input\",\"kind\":\"text\",\"text\":\"a\",\"settle\":true,\"timeout_ms\":[]}]", &s, "timeout_ms must be a number");
+    try expectError("[{\"op\":\"do\",\"text\":\"click ok\",\"ocr\":1}]", &s, "ocr must be");
+    try expectError("[{\"op\":\"find\",\"query\":\"ok\",\"ocr\":\"maybe\"}]", &s, "ocr must be");
+    try expectError("[{\"op\":\"settle\",\"quiet_ms\":\"x\"}]", &s, "quiet_ms must be a number");
+    try expectError("[{\"op\":\"input\",\"kind\":\"click\",\"x\":1,\"y\":1,\"ghost\":\"true\"}]", &s, "ghost must be true or false");
+    try expectError("[{\"op\":\"act\",\"id\":\"e1\",\"action\":\"press\",\"ghost\":true,\"live\":true}]", &s, "cannot both be set");
+    try testing.expect((try check(
+        \\[{"op":"act","id":"e1","action":"press","settle":{"idle_ms":30}},{"op":"do","text":"click ok","ocr":"auto","ghost":false},
+        \\ {"op":"settle","idle_ms":5},{"op":"snapshot","ocr":"off"},{"op":"input","kind":"key","combo":"tab","settle":true,"quiet_ms":10}]
+    , &s)) == null);
+    // Settle steps between distinct actions do not count as repeats.
+    try testing.expect((try check(
+        \\[{"op":"act","id":"e1","action":"press"},{"op":"settle"},{"op":"act","id":"e1","action":"focus"},{"op":"settle"},
+        \\ {"op":"input","kind":"key","combo":"tab"},{"op":"settle"},{"op":"do","text":"click ok"},{"op":"settle"}]
+    , &s)) == null);
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(testing.allocator);
     try many.append(testing.allocator, '[');

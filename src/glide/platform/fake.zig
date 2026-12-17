@@ -17,6 +17,7 @@
 const std = @import("std");
 const backend = @import("../backend.zig");
 const dom = @import("../dom.zig");
+const ocr_words = @import("../ocr.zig");
 
 pub const name = "fake";
 
@@ -28,6 +29,9 @@ pub var screen: dom.Rect = .{ .w = 1920, .h = 1080 };
 /// What `capture` reports, parents before children.
 pub var nodes: []const dom.Node = &.{};
 pub var capture_error: ?backend.Error = null;
+/// `capture` fails with `NotFound` while `now_ns` is in this range (no front
+/// window for a moment).
+pub var capture_gap: ?struct { from: u64, to: u64 } = null;
 /// Errors `perform` returns, per action.
 pub var action_errors: std.EnumArray(backend.Action, ?backend.Error) = .initFill(null);
 pub var input_error: ?backend.Error = null;
@@ -51,6 +55,50 @@ pub var readback: union(enum) { echo, none, fixed: []const u8 } = .echo;
 var last_set: [256]u8 = undefined;
 var last_set_len: usize = 0;
 
+// ---- optional hooks: a virtual clock, settle events, user input, ghost
+// input, menu shortcuts, the overlay and OCR ----
+
+/// The virtual clock the engine reads (`testClockNs`). `testSleepNs`
+/// advances it, so a settle that waits 120 ms takes no real time.
+pub var now_ns: u64 = 0;
+/// Virtual time a capture takes.
+pub var capture_cost_ns: u64 = 0;
+/// When false, `changes` returns null (no event source): the engine polls.
+pub var events: bool = true;
+/// Virtual times (ns since `watch`) at which the watched app changes.
+pub var change_at: []const u64 = &.{};
+/// Each frame replaces `nodes` from its virtual time on (absolute `now_ns`).
+pub const Frame = struct { at_ns: u64, nodes: []const dom.Node };
+pub var frames: []const Frame = &.{};
+pub var watched: ?i64 = null;
+/// The pid of the last `watch`, kept after `unwatch`.
+pub var last_watched: ?i64 = null;
+var watch_ns: u64 = 0;
+pub var watch_calls: usize = 0;
+pub var unwatch_calls: usize = 0;
+/// Called on each `changes` (a stop pressed while the engine settles).
+pub var on_changes: ?*const fn () void = null;
+/// What `userInputs` returns; null means unknown.
+pub var user_inputs: ?u64 = null;
+/// Called on each `userInputs`, e.g. to keep the user typing.
+pub var on_user: ?*const fn () void = null;
+pub var ghost_error: ?backend.Error = null;
+/// Menu items `menuShortcut` and `menuShortcutFind` know, per shortcut.
+pub const MenuItem = struct { key: []const u8, mods: backend.Modifiers, title: []const u8 };
+pub var menu_items: []const MenuItem = &.{};
+/// This many `menuShortcut` calls find nothing, as when the item the lookup
+/// found changed before the press.
+pub var menu_press_misses: usize = 0;
+/// When false, `overlay` is absent in effect: calls are not logged.
+pub var overlay_log: bool = true;
+/// Words `ocr` recognizes, in window-relative pixels.
+pub var ocr_result: []const ocr_words.Word = &.{};
+pub var ocr_error: ?backend.Error = null;
+pub var ocr_calls: usize = 0;
+/// `ocr` reads only the app's own window pixels (as macOS does), so the
+/// engine may OCR a window read by name. A var so a test can turn it off.
+pub var ocr_reads_window: bool = true;
+
 pub var captures: usize = 0;
 pub var retained: usize = 0;
 pub var released: usize = 0;
@@ -66,6 +114,7 @@ pub fn reset() void {
     screen = .{ .w = 1920, .h = 1080 };
     nodes = &.{};
     capture_error = null;
+    capture_gap = null;
     action_errors = .initFill(null);
     input_error = null;
     open_error = null;
@@ -76,6 +125,27 @@ pub fn reset() void {
     on_input = null;
     readback = .echo;
     last_set_len = 0;
+    now_ns = 0;
+    capture_cost_ns = 0;
+    events = true;
+    change_at = &.{};
+    frames = &.{};
+    watched = null;
+    last_watched = null;
+    watch_ns = 0;
+    watch_calls = 0;
+    unwatch_calls = 0;
+    on_changes = null;
+    user_inputs = null;
+    on_user = null;
+    ghost_error = null;
+    menu_items = &.{};
+    menu_press_misses = 0;
+    overlay_log = true;
+    ocr_result = &.{};
+    ocr_error = null;
+    ocr_calls = 0;
+    ocr_reads_window = true;
     captures = 0;
     retained = 0;
     released = 0;
@@ -103,6 +173,7 @@ pub fn probe() backend.Probe {
 
 pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void {
     if (capture_error) |e| return e;
+    if (capture_gap) |g| if (now_ns >= g.from and now_ns < g.to) return error.NotFound;
     if (opts.app.len > 0 and !containsIgnoreCase(app, opts.app)) return error.NotFound;
     captures += 1;
     last_deadline_ms = opts.deadline_ms;
@@ -111,6 +182,10 @@ pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) backend.Error!void
     b.snap.pid = pid;
     b.snap.screen = screen;
     if (partial) b.snap.complete = false;
+    now_ns += capture_cost_ns;
+    for (frames) |f| if (f.at_ns <= now_ns) {
+        nodes = f.nodes;
+    };
     for (nodes, 0..) |n, i| {
         var node = n;
         node.handle = captures * per_capture + i + 1;
@@ -185,6 +260,97 @@ pub fn openApp(name_or_path: []const u8) backend.Error!void {
 pub fn openUrl(url: []const u8) backend.Error!void {
     if (open_error) |e| return e;
     record("open_url {s}", .{url});
+}
+
+pub fn testClockNs() u64 {
+    return now_ns;
+}
+
+pub fn testSleepNs(ns: u64) void {
+    now_ns += ns;
+}
+
+pub fn watch(target: i64) void {
+    watch_calls += 1;
+    if (watched != target) watch_ns = now_ns;
+    watched = target;
+    last_watched = target;
+}
+
+pub fn changes() ?u64 {
+    if (on_changes) |f| f();
+    if (!events) return null;
+    var n: u64 = 0;
+    for (change_at) |t| n += @intFromBool(watched != null and watch_ns + t <= now_ns);
+    return n;
+}
+
+pub fn unwatch() void {
+    unwatch_calls += 1;
+    watched = null;
+}
+
+pub fn userInputs() ?u64 {
+    if (on_user) |f| f();
+    return user_inputs;
+}
+
+pub fn ghostInput(ev: backend.InputEvent, target: i64) backend.Error!void {
+    if (ghost_error) |e| return e;
+    switch (ev) {
+        .click => |c| record("ghost click {d},{d} pid {d}", .{ c.x, c.y, target }),
+        .move => |m| record("ghost move {d},{d} pid {d}", .{ m.x, m.y, target }),
+        .text => |t| record("ghost text \"{s}\" pid {d}", .{ t, target }),
+        .key => |k| record("ghost key {s} pid {d}", .{ k.key, target }),
+        else => return error.Unsupported,
+    }
+}
+
+fn findMenu(key: backend.Key, mods: backend.Modifiers) ?[]const u8 {
+    for (menu_items) |m| {
+        if (std.ascii.eqlIgnoreCase(m.key, key) and @as(u8, @bitCast(m.mods)) == @as(u8, @bitCast(mods))) return m.title;
+    }
+    return null;
+}
+
+pub fn menuShortcutFind(target: i64, key: backend.Key, mods: backend.Modifiers, title_buf: []u8) backend.Error!?[]const u8 {
+    _ = target;
+    const t = findMenu(key, mods) orelse return null;
+    const n = @min(t.len, title_buf.len);
+    @memcpy(title_buf[0..n], t[0..n]);
+    return title_buf[0..n];
+}
+
+pub fn menuShortcut(target: i64, key: backend.Key, mods: backend.Modifiers, title_buf: []u8) backend.Error!?[]const u8 {
+    if (menu_press_misses > 0) {
+        menu_press_misses -= 1;
+        return null;
+    }
+    const t = (try menuShortcutFind(target, key, mods, title_buf)) orelse return null;
+    record("menu \"{s}\" pid {d}", .{ t, target });
+    return t;
+}
+
+pub fn overlay(cmd: backend.Overlay) void {
+    if (!overlay_log) return;
+    switch (cmd) {
+        .config => |c| record("overlay config {} #{x:0>6}", .{ c.enable, c.accent }),
+        .point => |p| record("overlay {s} {d},{d}{s}", .{ if (p.press) "press" else "point", p.x, p.y, if (p.ghost) " ghost" else "" }),
+        .drag => |d| record("overlay drag {d},{d} {d},{d}", .{ d.x, d.y, d.to_x, d.to_y }),
+        .ring => |r| record("overlay ring {d},{d} {d}x{d} \"{s}\"", .{ r.x, r.y, r.w, r.h, r.label }),
+        .hide => record("overlay hide", .{}),
+    }
+}
+
+pub fn overlayPause(on: bool) void {
+    if (overlay_log) record("overlay pause {}", .{on});
+}
+
+pub fn ocr(b: *dom.Builder, window_rect: dom.Rect, target: i64) backend.Error!void {
+    _ = target;
+    ocr_calls += 1;
+    if (ocr_error) |e| return e;
+    _ = try ocr_words.addWords(b, ocr_result, .{ .origin_x = window_rect.x, .origin_y = window_rect.y });
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {

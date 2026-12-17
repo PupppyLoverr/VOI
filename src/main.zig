@@ -86,6 +86,7 @@ const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const monitor_mod = @import("core/monitor/monitor.zig");
 const tides_cli = @import("core/monitor/tides_cli.zig");
 const crew_cli = @import("core/crew/crew_cli.zig");
+const glide_mcp = @import("glide/mcp.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
@@ -5270,6 +5271,17 @@ fn mainC(c_argc_in: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char)
         defer threaded.deinit();
         io_mod.setIo(threaded.io());
         const code = try crew_cli.run(processAllocator(), cli_args[1..]);
+        if (code != 0) exitFast(code);
+        return;
+    }
+    // `vouy glide mcp`: the Glide desktop engine as an MCP server on stdio.
+    if (cli_args.len > 0 and std.mem.eql(u8, cli_args[0], "glide")) {
+        io_mod.setRawEnviron(raw_env);
+        const process_args = argsFromRaw(raw_args);
+        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+        defer threaded.deinit();
+        io_mod.setIo(threaded.io());
+        const code = glide_mcp.cli(processAllocator(), threaded.io(), cli_args[1..]);
         if (code != 0) exitFast(code);
         return;
     }
