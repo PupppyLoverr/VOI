@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-const LATEST: i64 = 3;
+const LATEST: i64 = 4;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct MemoryRow {
@@ -90,6 +90,25 @@ fn migrate(conn: &Connection, legacy: Option<&Path>) -> rusqlite::Result<()> {
                     updated_ms INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS memories_scope_project ON memories(scope, project_path);",
+            )?,
+            // Glide shortcuts (app/src/glide_macro.rs). A row with no memory_id
+            // is a candidate and stays hidden; a promoted one points at its
+            // `glide_macro` memory row, which is the user's on/off switch.
+            4 => tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS glide_macros(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id INTEGER,
+                    phrase_key TEXT UNIQUE NOT NULL,
+                    phrase TEXT NOT NULL DEFAULT '',
+                    app TEXT NOT NULL DEFAULT '',
+                    steps TEXT NOT NULL,
+                    sig TEXT NOT NULL,
+                    successes INTEGER NOT NULL DEFAULT 0,
+                    failures INTEGER NOT NULL DEFAULT 0,
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_ms INTEGER NOT NULL DEFAULT 0,
+                    last_used_ms INTEGER NOT NULL DEFAULT 0
+                );",
             )?,
             _ => {}
         }
@@ -357,7 +376,101 @@ impl Store {
     }
 }
 
+/// One Glide shortcut row (see app/src/glide_macro.rs). `memory_enabled` is
+/// the linked memory row's switch: `None` when there is no memory row (a
+/// candidate, or the user deleted it).
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GlideMacroRow {
+    pub id: i64,
+    pub memory_id: Option<i64>,
+    pub memory_enabled: Option<bool>,
+    pub phrase_key: String,
+    pub phrase: String,
+    pub app: String,
+    pub steps: String,
+    pub sig: String,
+    pub successes: i64,
+    pub failures: i64,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub last_used_ms: u64,
+}
+
+const GLIDE_MACRO_COLUMNS: &str = "g.id, g.memory_id, m.enabled, g.phrase_key, g.phrase, g.app, g.steps, g.sig, g.successes, g.failures, g.created_ms, g.updated_ms, g.last_used_ms";
+
+fn glide_macro_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GlideMacroRow> {
+    Ok(GlideMacroRow {
+        id: r.get(0)?,
+        memory_id: r.get(1)?,
+        memory_enabled: r.get::<_, Option<i64>>(2)?.map(|v| v != 0),
+        phrase_key: r.get(3)?,
+        phrase: r.get(4)?,
+        app: r.get(5)?,
+        steps: r.get(6)?,
+        sig: r.get(7)?,
+        successes: r.get(8)?,
+        failures: r.get(9)?,
+        created_ms: r.get::<_, i64>(10)? as u64,
+        updated_ms: r.get::<_, i64>(11)? as u64,
+        last_used_ms: r.get::<_, i64>(12)? as u64,
+    })
+}
+
+impl Store {
+    pub fn glide_macro(&self, phrase_key: &str) -> Option<GlideMacroRow> {
+        let conn = lock(&self.conn);
+        let sql = format!("SELECT {GLIDE_MACRO_COLUMNS} FROM glide_macros g LEFT JOIN memories m ON m.id = g.memory_id WHERE g.phrase_key = ?1");
+        conn.query_row(&sql, [phrase_key], glide_macro_row).ok()
+    }
+
+    pub fn glide_macros(&self) -> Vec<GlideMacroRow> {
+        let conn = lock(&self.conn);
+        let sql = format!("SELECT {GLIDE_MACRO_COLUMNS} FROM glide_macros g LEFT JOIN memories m ON m.id = g.memory_id ORDER BY g.updated_ms DESC, g.id DESC");
+        let Ok(mut st) = conn.prepare(&sql) else { return vec![] };
+        st.query_map([], glide_macro_row).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Inserts or replaces the row with the same `phrase_key`; returns its id.
+    pub fn put_glide_macro(&self, row: &GlideMacroRow) -> Result<i64, String> {
+        let now = now_ms();
+        let created = if row.created_ms == 0 { now } else { row.created_ms };
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO glide_macros(memory_id, phrase_key, phrase, app, steps, sig, successes, failures, created_ms, updated_ms, last_used_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(phrase_key) DO UPDATE SET memory_id=excluded.memory_id, phrase=excluded.phrase, app=excluded.app, steps=excluded.steps,
+               sig=excluded.sig, successes=excluded.successes, failures=excluded.failures, updated_ms=excluded.updated_ms, last_used_ms=excluded.last_used_ms",
+            params![
+                row.memory_id,
+                row.phrase_key,
+                row.phrase,
+                row.app,
+                row.steps,
+                row.sig,
+                row.successes,
+                row.failures,
+                created as i64,
+                now as i64,
+                row.last_used_ms as i64
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row("SELECT id FROM glide_macros WHERE phrase_key = ?1", [&row.phrase_key], |r| r.get(0)).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_glide_macro(&self, phrase_key: &str) -> Result<(), String> {
+        lock(&self.conn).execute("DELETE FROM glide_macros WHERE phrase_key = ?1", [phrase_key]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 static STORE: OnceLock<Store> = OnceLock::new();
+
+/// The app's store, for modules whose logic takes `&Store` (so tests can pass
+/// `Store::memory()`).
+pub fn shared() -> &'static Store {
+    store()
+}
 
 fn store() -> &'static Store {
     STORE.get_or_init(|| {
@@ -517,6 +630,48 @@ mod tests {
         s.replace_threads(vec![]).unwrap();
         assert!(s.cached_threads().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_4_adds_glide_macros_to_an_existing_store() {
+        let dir = temp("glide-macros");
+        let path = dir.join("v.db");
+        {
+            // A version 3 store with one memory, as shipped before.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version(version INTEGER NOT NULL); INSERT INTO schema_version(version) VALUES(3);
+                 CREATE TABLE prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE projects(path TEXT PRIMARY KEY, icon TEXT, color INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, last_used INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE drafts(cwd TEXT PRIMARY KEY, text TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE memories(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL DEFAULT 'global', project_path TEXT NOT NULL DEFAULT '',
+                   category TEXT NOT NULL DEFAULT 'note', content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+                   created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO memories(content) VALUES('Prefers Bun');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path, None).unwrap();
+        assert_eq!(store.list_memories().len(), 1, "old rows kept");
+        let mem = store.add_memory("global", "", "glide_macro", "Glide shortcut: \"x\"", "glide").unwrap();
+        let row = GlideMacroRow { memory_id: Some(mem.id), phrase_key: "x".into(), steps: "[]".into(), sig: "s".into(), successes: 2, ..Default::default() };
+        let id = store.put_glide_macro(&row).unwrap();
+        assert_eq!(store.put_glide_macro(&GlideMacroRow { successes: 3, ..row.clone() }).unwrap(), id, "same key, same row");
+        let got = store.glide_macro("x").unwrap();
+        assert_eq!((got.successes, got.memory_enabled), (3, Some(true)));
+        store.set_memory_enabled(mem.id, false).unwrap();
+        assert_eq!(store.glide_macro("x").unwrap().memory_enabled, Some(false));
+        store.delete_memory(mem.id).unwrap();
+        assert_eq!(store.glide_macro("x").unwrap().memory_enabled, None);
+        assert_eq!(store.glide_macros().len(), 1);
+        store.delete_glide_macro("x").unwrap();
+        assert!(store.glide_macro("x").is_none());
+        drop(store);
+        let reopened = Store::open(&path, None).unwrap();
+        let version: i64 = lock(&reopened.conn).query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, LATEST);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

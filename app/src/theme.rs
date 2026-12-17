@@ -22,6 +22,8 @@ pub struct Theme {
     pub danger: Hsla,
     pub good: Hsla,
     pub menu: Hsla,
+    /// Caution: steps that wait for the user's OK.
+    pub warn: Hsla,
 }
 
 impl Global for Theme {}
@@ -108,6 +110,7 @@ pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
             danger: hex(0xf87171),
             good: hex(mix(text, bg, 0.14)),
             menu: hex(mix(bg, 0xffffff, 0.095)),
+            warn: hex(0xfbbf24),
         }
     } else {
         Theme {
@@ -131,6 +134,8 @@ pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
             danger: hex(0xdc2626),
             good: hex(mix(text, bg, 0.18)),
             menu: hex(mix(bg, 0x000000, 0.065)),
+            // 5.6:1 or better on the light menus, for small text.
+            warn: hex(0x92400e),
         }
     }
 }
@@ -183,6 +188,25 @@ pub fn palette() -> Vec<Vec<u32>> {
     let mut rows: Vec<Vec<u32>> = [0.92, 0.82, 0.68, 0.55, 0.42, 0.28, 0.14].iter().map(|&l| (0..12).map(|i| hsl(i as f32 * 30., if l > 0.85 || l < 0.2 { 0.55 } else { 0.72 }, l)).collect()).collect();
     rows.push((0..12).map(|i| mix(0x000000, 0xffffff, i as f32 / 11.)).collect());
     rows
+}
+
+/// Vouy blue for the on-screen agent cursor when the theme's accent would
+/// not show: about 5:1 on white and 4:1 on black.
+pub const OVERLAY_BLUE: u32 = 0x2563eb;
+
+/// The colour for Glide's agent cursor halo, ripple, target ring and drag
+/// path. These draw over other apps, light or dark, so a grey accent
+/// (Graphite, Pitch, Paper) or one that vanishes on white or black is
+/// replaced with Vouy blue.
+pub fn overlay_accent(accent: u32) -> u32 {
+    let (r, g, b) = (ch(accent, 16) / 255., ch(accent, 8) / 255., ch(accent, 0) / 255.);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.;
+    let sat = if max == min { 0. } else { (max - min) / (1. - (2. * l - 1.).abs()) };
+    let lum = luminance(accent);
+    let on_white = 1.05 / (lum + 0.05);
+    let on_black = (lum + 0.05) / 0.05;
+    if sat < 0.2 || on_white < 1.5 || on_black < 1.5 { OVERLAY_BLUE } else { accent }
 }
 
 pub fn is_dark(bg: u32) -> bool {
@@ -273,6 +297,27 @@ mod tests {
     fn mixes_colors() {
         assert_eq!(super::mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(super::mix(0x102030, 0x102030, 0.3), 0x102030);
+    }
+
+    #[test]
+    fn overlay_accent_stays_visible() {
+        use super::{OVERLAY_BLUE, overlay_accent};
+        // Graphite, Pitch and Paper are grey: Vouy blue instead.
+        for grey in [0xf2f2f2, 0xf5f5f5, 0x111111, 0x808080] {
+            assert_eq!(overlay_accent(grey), OVERLAY_BLUE, "{grey:06x}");
+        }
+        // Coloured accents keep their colour.
+        for c in [0x58a6ff, 0x34d399, 0xfb923c, 0xa78bfa, 0xc2591a, 0x2563eb, 0x16804a, 0xd6336c] {
+            assert_eq!(overlay_accent(c), c, "{c:06x}");
+        }
+        // A pale yellow disappears on white.
+        assert_eq!(overlay_accent(0xfff7a0), OVERLAY_BLUE);
+    }
+
+    #[test]
+    fn light_warn_reads_on_light_menus() {
+        let t = super::build(false, 0xffffff, 0x111111, 0x111111, false);
+        assert_eq!(crate::glide_native::rgb(t.warn), 0x92400e);
     }
 }
 

@@ -397,8 +397,58 @@ pub fn shutdown() {
     }
 }
 
+/// The engine request that hides (`true`) or shows again (`false`) its
+/// on-screen agent cursor, ring and callout. An engine without the `pause`
+/// field answers with an error, which is ignored.
+fn overlay_pause_request(pause: bool) -> Value {
+    json!({"op": "overlay", "pause": pause})
+}
+
+/// Keeps the engine's overlay hidden while a screenshot is taken, so the
+/// agent cursor and callouts are not in the picture. The overlay comes back
+/// when this is dropped, however the screenshot ends.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct OverlayPause<F: FnMut(bool) -> bool> {
+    send: F,
+    paused: bool,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<F: FnMut(bool) -> bool> OverlayPause<F> {
+    /// `send(pause)` sends the request and returns true when it was sent.
+    fn start(mut send: F) -> Self {
+        let paused = send(true);
+        Self { send, paused }
+    }
+}
+
+impl<F: FnMut(bool) -> bool> Drop for OverlayPause<F> {
+    fn drop(&mut self) {
+        if self.paused {
+            (self.send)(false);
+        }
+    }
+}
+
+/// Hides the engine's overlay until the returned guard drops. The hide is
+/// skipped (no wait) while another engine call runs; once sent, the show
+/// always follows.
+#[cfg(target_os = "linux")]
+fn pause_overlay() -> OverlayPause<impl FnMut(bool) -> bool> {
+    OverlayPause::start(|pause| {
+        let req = overlay_pause_request(pause);
+        if pause {
+            glide_native::call_if_idle(&req).is_some()
+        } else {
+            let _ = glide_native::call(&req);
+            true
+        }
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub fn take_linux_screenshot(path: &std::path::Path) -> Result<(), String> {
+    let _overlay = pause_overlay();
     let attempts: &[(&str, Vec<String>)] = &[
         ("spectacle", vec!["-b".into(), "-n".into(), "-f".into(), "-o".into(), path.to_string_lossy().into_owned()]),
         ("grim", vec![path.to_string_lossy().into_owned()]),
@@ -557,6 +607,9 @@ fn run_linux_single(action: &str, input: &Value) -> Value {
     if matches!(action, "pill" | "callout" | "highlight" | "point") {
         return json!({"ok": true, "shown": action});
     }
+
+    // The daemon's screenshot must not show the engine's agent cursor.
+    let _overlay = (action == "screenshot").then(pause_overlay);
 
     let mut req = input.clone();
     if !req.is_object() {
@@ -933,7 +986,8 @@ end tell"#;
 /// Ops the `computer_use` tool passes to the Glide engine.
 const ENGINE_TOOL_OPS: [&str; 5] = ["snapshot", "act", "find", "do", "input"];
 /// Ops `glide_step` sends to the engine unchanged (docs/glide-engine.md).
-const ENGINE_OPS: [&str; 9] = ["probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config"];
+const ENGINE_OPS: [&str; 13] =
+    ["probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config", "settle", "takeover", "overlay", "web_open"];
 /// Most steps one batch runs, matching the engine's plan check.
 const MAX_BATCH_STEPS: usize = 32;
 /// A `find` match is acted on alone only with at least this score and this
@@ -969,6 +1023,8 @@ const STOPPED_ERROR: &str = "The user stopped desktop control.";
 const STOPPED_HINT: &str = "Do not retry or try another way. Tell the user, and wait for their next message.";
 /// What the model hears when an action names an old snapshot (code `stale`).
 const STALE_HINT: &str = "The screen changed since that snapshot. Take a new snapshot and use its ids.";
+/// What the model hears when Live input waited for the user (code `user_active`).
+const USER_ACTIVE_HINT: &str = "The user is using the mouse or keyboard. Wait a moment with the wait action, then try again.";
 /// Actions that only read the screen, wait or draw the overlay, which still
 /// run while desktop control is stopped (like `snapshot` and `find` in the
 /// engine). Everything else is refused.
@@ -994,6 +1050,7 @@ fn explain_refusal(reply: &mut Value) {
             put(reply, "hint", json!(STOPPED_HINT));
         }
         "stale" => put(reply, "hint", json!(STALE_HINT)),
+        "user_active" => put(reply, "hint", json!(USER_ACTIVE_HINT)),
         _ => {}
     }
 }
@@ -1016,9 +1073,12 @@ fn run_action(action: &str, input: &Value) -> Value {
         for key in ["w", "h", "width", "height"] { target[key] = json!(0); }
         return run_action("point", &target);
     }
-    if action == "wait" {
-        let ms = input["ms"].as_i64().unwrap_or(300).clamp(10, 10_000) as u64;
-        return if wait_unless_stopped(Duration::from_millis(ms)) { json!({"ok": true, "waited_ms": ms}) } else { stopped_reply() };
+    if action == "wait" || action == "settle" {
+        let mut input = input.clone();
+        if let Some(obj) = input.as_object_mut() {
+            obj.insert("action".into(), json!(action));
+        }
+        return wait_for_settle(&input);
     }
     if let Some(reply) = run_native(action, input) {
         return reply;
@@ -1030,6 +1090,43 @@ fn run_action(action: &str, input: &Value) -> Value {
     }
     let reply = run_legacy(action, input);
     if has_native_route(action) { with_via(reply, "legacy") } else { reply }
+}
+
+/// `wait` and `settle`: wait until the app stops changing, up to `ms`
+/// (default 300 for `wait`, 1000 for `settle`), through the engine's settle
+/// op. Falls back to a plain sleep when the engine has no settle op.
+fn wait_for_settle(input: &Value) -> Value {
+    let default = if input["action"] == "settle" || input["op"] == "settle" { 1000 } else { 300 };
+    let ms = input["ms"].as_i64().or_else(|| input["timeout_ms"].as_i64()).unwrap_or(default).clamp(10, 10_000) as u64;
+    if glide_native::is_halted() {
+        return stopped_reply();
+    }
+    // An explicit `wait` lasts its whole time unless the app changes;
+    // `settle` returns soon when nothing changes.
+    let explicit_wait = input["action"] == "wait" || input["op"] == "wait";
+    let req = if explicit_wait { glide_native::wait_request(ms) } else { glide_native::settle_request(ms) };
+    let reply = glide_native::call_or_fail(&req);
+    if glide_native::watched(&reply) {
+        let waited = reply["settle"]["ms"].as_f64().or_else(|| reply["ms"].as_f64()).unwrap_or(0.0);
+        let timed_out = reply["settle"]["timed_out"].as_bool().unwrap_or(false);
+        return json!({"ok": true, "waited_ms": waited, "settled": !timed_out, "via": "settle"});
+    }
+    if glide_native::code(&reply) == "halted" {
+        return stopped_reply();
+    }
+    // No settle op, or no app to watch: a plain wait.
+    if wait_unless_stopped(Duration::from_millis(ms)) { json!({"ok": true, "waited_ms": ms}) } else { stopped_reply() }
+}
+
+/// Asks the engine to wait until the app stops changing after `act`, `do`
+/// and `input`, unless the caller said `settle: false`. This replaces fixed
+/// waits after acting; an engine without settle ignores the field.
+fn add_settle(req: &mut Value) {
+    if matches!(req["op"].as_str(), Some("act" | "do" | "input"))
+        && let Some(obj) = req.as_object_mut()
+    {
+        obj.entry("settle").or_insert(json!(true));
+    }
 }
 
 /// Sleeps for `total`, waking early when the user stops desktop control, so
@@ -1077,7 +1174,7 @@ fn run_legacy(action: &str, input: &Value) -> Value {
 fn run_native(action: &str, input: &Value) -> Option<Value> {
     match action {
         "snapshot" => Some(native_snapshot(input)),
-        "act" | "find" | "do" => Some(native_direct(action, input)),
+        "act" | "find" | "do" | "web_open" => Some(native_direct(action, input)),
         "input" => Some(native_input(input)),
         "read_ui" | "read_screen" => native_read_ui(action, input),
         "click_text" => native_click_text(input),
@@ -1101,6 +1198,11 @@ fn has_native_route(action: &str) -> bool {
 fn show_activity(action: &str, input: &Value) {
     #[cfg(target_os = "linux")]
     {
+        // The engine draws its own cursor, ring and callout for the actions
+        // it performs once its overlay is on.
+        if glide_native::native_overlay_on() {
+            return;
+        }
         if let Some(ov) = linux_runtime::overlay_payload_for(action, input) {
             linux_runtime::send_overlay(&ov);
         }
@@ -1133,15 +1235,45 @@ fn native_snapshot(input: &Value) -> Value {
         return legacy;
     }
     if input["query"].as_str().is_none_or(|q| q.trim().is_empty()) {
+        if input.get("ocr").is_none() && wants_ocr_retry(&reply) {
+            let mut req = engine_request("snapshot", input);
+            req["ocr"] = json!("on");
+            req.as_object_mut().map(|o| o.remove("diff"));
+            let ocr = glide_native::call_or_fail(&req);
+            if glide_native::ok(&ocr) && named_in(&ocr) > named_in(&reply) {
+                reply = ocr;
+            }
+        }
         add_sparse_hint(&mut reply);
     }
     with_via(reply, "element")
 }
 
+/// Named elements in a snapshot reply.
+fn named_in(reply: &Value) -> usize {
+    count_named(reply["text"].as_str().unwrap_or(""))
+}
+
+/// True when a full snapshot names almost nothing and was not read with OCR
+/// yet, so reading it again with OCR may find text before a screenshot is
+/// needed. Masked (sensitive) apps are never read with OCR.
+fn wants_ocr_retry(reply: &Value) -> bool {
+    glide_native::ok(reply)
+        && reply["diff"] != true
+        && reply["masked"] != true
+        && !has_ocr_nodes(reply["text"].as_str().unwrap_or(""))
+        && named_in(reply) < SPARSE_NAMED_NODES
+}
+
+/// True when snapshot text already has OCR nodes (lines marked ` ocr`).
+pub fn has_ocr_nodes(text: &str) -> bool {
+    text.lines().any(|l| l.trim_start().starts_with("[e") && (l.ends_with(" ocr") || l.contains(" ocr ")))
+}
+
 fn native_direct(action: &str, input: &Value) -> Value {
     show_activity(action, input);
     let mut req = engine_request(action, input);
-    ghost_where_input_misses(&mut req, xwayland_input());
+    add_settle(&mut req);
     let mut reply = glide_native::call_or_fail(&req);
     if falls_back(&reply, false) {
         put(&mut reply, "hint", json!(NATIVE_UNAVAILABLE_HINT));
@@ -1154,17 +1286,23 @@ fn native_direct(action: &str, input: &Value) -> Value {
 /// `needs_confirmation` before it reports `unsupported`, and the per-OS path
 /// has no such check.
 ///
-/// In a Wayland session engine input is XTest, which may reach only XWayland
-/// windows, so the engine is asked only when it has no input of its own (it
-/// then checks and refuses without posting); otherwise the older daemon
-/// (portal, ydotool) sends the input, without the engine's check.
+/// In a Wayland session the engine posts Live input through the
+/// xdg-desktop-portal (not XTest), so it is asked there too. Its portal
+/// `permission` reply is final: the older daemon would show a second portal
+/// dialog.
+///
+/// Ghost input never reaches the older per-OS path: that path moves the
+/// real pointer and types into the focused window. When the engine cannot
+/// deliver it, the reply says so.
 fn native_input(input: &Value) -> Value {
-    let req = engine_request("input", input);
+    let mut req = engine_request("input", input);
+    add_settle(&mut req);
     let legacy = input_to_legacy(&req);
-    if ask_engine_for_input(glide_native::input_available(), glide_native::tree_available(), wayland_session()) {
+    let ghost = req["ghost"] == json!(true);
+    if ghost || ask_engine_for_input(glide_native::input_available(), glide_native::tree_available()) {
         show_activity(legacy.as_ref().map_or("input", |(a, _)| *a), input);
         let reply = glide_native::call_or_fail(&req);
-        if !falls_back(&reply, false) {
+        if !legacy_after(&reply, ghost, false, wayland_session()) {
             return with_via(reply, "input");
         }
     }
@@ -1403,10 +1541,11 @@ fn native_legacy_input(action: &str, input: &Value) -> Option<Value> {
     if !engine_input_ok() {
         return None;
     }
-    let req = legacy_to_input(action, input)?;
+    let mut req = legacy_to_input(action, input)?;
+    add_settle(&mut req);
     show_activity(action, input);
     let reply = glide_native::call_or_fail(&req);
-    if falls_back(&reply, true) {
+    if legacy_after(&reply, req["ghost"] == json!(true), true, wayland_session()) {
         return None;
     }
     Some(legacy_input_reply(action, input, reply))
@@ -1442,13 +1581,17 @@ fn legacy_input_reply(action: &str, input: &Value, reply: Value) -> Value {
 /// (view_glide.rs `prepare_action`) and sets it only after the user agrees.
 fn engine_request(action: &str, input: &Value) -> Value {
     let keys: &[&str] = match action {
-        "snapshot" => &["max_nodes", "app", "diff", "query"],
-        "act" => &["id", "value", "ghost", "live", "confirm", "rev"],
+        "snapshot" => &["max_nodes", "app", "diff", "query", "ocr"],
+        "act" => &["id", "value", "ghost", "live", "confirm", "rev", "settle"],
         "find" => &["query", "limit"],
-        "do" => &["text", "confirm", "ghost", "live", "rev"],
+        "do" => &["text", "confirm", "ghost", "live", "rev", "settle"],
+        // Glide's own browser: the engine takes only http, https and
+        // about:blank, and picks the browser and profile itself.
+        "web_open" => &["url"],
         // `confirm` too: the engine gates a click on a Send button or typed
-        // "delete" text, and the confirmed retry must reach it.
-        "input" => &["kind", "x", "y", "to_x", "to_y", "dx", "dy", "button", "count", "combo", "text", "confirm", "rev"],
+        // "delete" text, and the confirmed retry must reach it. `ghost`
+        // delivers the input to the app without moving the user's pointer.
+        "input" => &["kind", "x", "y", "to_x", "to_y", "dx", "dy", "button", "count", "combo", "text", "confirm", "rev", "settle", "ghost"],
         _ => &[],
     };
     let mut req = serde_json::Map::new();
@@ -1544,35 +1687,28 @@ fn legacy_to_input(action: &str, input: &Value) -> Option<Value> {
 }
 
 /// True when the older pointer and keyboard actions may move to engine input.
-/// In a Linux Wayland session XTest may reach only XWayland windows, so those
-/// actions keep the older daemon (portal, ydotool) as before.
 fn engine_input_ok() -> bool {
-    glide_native::input_available() && !wayland_session()
+    engine_input_ok_for(glide_native::input_available(), glide_native::tree_available(), wayland_session())
+}
+
+/// In a Wayland session the engine posts input through the desktop portal
+/// whenever it is asked, even while its probe still reports `input: false`,
+/// so an engine that reads the screen there takes the input too.
+fn engine_input_ok_for(input_ok: bool, tree_ok: bool, wayland: bool) -> bool {
+    input_ok || (wayland && tree_ok)
 }
 
 /// Whether the `input` op goes to the engine (see `native_input`).
-fn ask_engine_for_input(input_ok: bool, tree_ok: bool, wayland: bool) -> bool {
-    if wayland { tree_ok && !input_ok } else { input_ok || tree_ok }
+fn ask_engine_for_input(input_ok: bool, tree_ok: bool) -> bool {
+    input_ok || tree_ok
 }
 
-/// True when the engine would post input that may miss the window in front
-/// (XTest into XWayland under a Wayland session).
-fn xwayland_input() -> bool {
-    glide_native::input_available() && wayland_session()
-}
-
-/// Adds `"ghost": true` to an `act` or `do` request that names no mode when
-/// engine input may miss the window in front, so the engine never falls back
-/// to XTest there; the step then reports `unsupported` or `done:false` and
-/// the caller uses the older path.
-fn ghost_where_input_misses(req: &mut Value, xwayland: bool) {
-    if xwayland
-        && matches!(req["op"].as_str(), Some("act" | "do"))
-        && req.get("ghost").is_none()
-        && req.get("live").is_none()
-    {
-        req["ghost"] = json!(true);
-    }
+/// True when an engine input reply hands the step to the older per-OS path.
+/// Never for ghost input (that path moves the real pointer), and never for
+/// the engine's portal `permission` reply on Wayland (the older daemon would
+/// ask in a second portal dialog).
+fn legacy_after(reply: &Value, ghost: bool, mapped: bool, wayland: bool) -> bool {
+    !ghost && falls_back(reply, mapped) && !(wayland && glide_native::code(reply) == "permission")
 }
 
 fn wayland_session() -> bool {
@@ -1851,6 +1987,47 @@ fn batch_step(step: &Value) -> (String, Value) {
     (act.to_owned(), step.clone())
 }
 
+/// `glide_step` for one owner of the input lease. Element actions from an
+/// owner without the Live lease are sent with `"ghost": true`; Live input from
+/// a second owner waits up to 1.5 s, then gets code `busy`. The user preempts
+/// teammates and agents, so the Glide panel never waits behind one.
+pub fn glide_step_as(owner: &crate::glide_lease::Owner, name: &str, act: &Value, label: Option<&str>) -> Result<Value, String> {
+    // Element identity: ids are never reused inside one engine, so the id is a
+    // safe key while every owner shares the engine snapshot.
+    let id = act["id"].as_str().map(str::to_string).or_else(|| act["id"].as_u64().map(|n| format!("e{n}")));
+    let key = id.filter(|_| act["op"] == "act");
+    let target = key.as_deref().map(|k| crate::glide_lease::Target { key: k, label: label.unwrap_or(k) });
+    crate::glide_lease::global().call(owner, name, act, target, &glide_native::is_halted, glide_step)
+}
+
+/// The coding agent's `computer_use` for session `sid`, under its lease: the
+/// raw reply of `run`, or the lease's `busy` reply.
+fn run_as(sid: &str, action: &str, input: &Value) -> Value {
+    let mut req = input.clone();
+    if let Some(obj) = req.as_object_mut() {
+        obj.insert("op".into(), json!(action));
+    } else {
+        req = json!({"op": action});
+    }
+    let owner = crate::glide_lease::Owner::Chat(sid.to_string());
+    match crate::glide_lease::global().begin(&owner, &crate::i18n::tr("Coding agent"), &req, None, &glide_native::is_halted) {
+        // `apply` adds `"ghost": true` (and drops `live`) when this owner does
+        // not hold the Live lease; the ticket lives until the call ends.
+        Ok(ticket) => run(action, &ticket.apply(input)),
+        Err(busy) => busy.reply(),
+    }
+}
+
+/// `tool_reply` under the session's input lease.
+pub fn tool_reply_as(sid: &str, action: &str, input: &Value) -> Value {
+    tool_reply_from(action, run_as(sid, action, input))
+}
+
+/// Lets go of the coding agent session's input lease (its turn ended).
+pub fn release_lease(sid: &str) {
+    crate::glide_lease::global().release(&crate::glide_lease::Owner::Chat(sid.to_string()));
+}
+
 /// Runs one Glide step on any OS and returns the engine-style reply.
 ///
 /// Engine ops (`snapshot`, `act`, `find`, `do`, `batch`, `probe`, `classify`,
@@ -1877,9 +2054,7 @@ pub fn glide_step(act: &Value) -> Result<Value, String> {
         return Ok(reply);
     }
     if ENGINE_OPS.contains(&op) {
-        let mut req = act.clone();
-        ghost_where_input_misses(&mut req, xwayland_input());
-        return glide_native::call(&req);
+        return glide_native::call(act);
     }
     if let Some(refusal) = glide_op_refusal(op) {
         return Ok(refusal);
@@ -1964,11 +2139,339 @@ fn reads_screen(action: &str, input: &Value) -> bool {
     })
 }
 
+/// True when a `computer_use` call says the user approved a destructive step
+/// (`confirm: true` at the top level or on any batch step). The model's word
+/// is not enough: the app asks the user itself before it runs the call.
+pub fn claims_confirm(action: &str, input: &Value) -> bool {
+    if input["confirm"] == true {
+        return true;
+    }
+    action == "batch"
+        && input["actions"].as_array().is_some_and(|steps| steps.iter().take(MAX_BATCH_STEPS).any(|st| st["confirm"] == true))
+}
+
+/// One line for the permission prompt: what the gated step does.
+pub fn confirm_subject(action: &str, input: &Value, reason: Option<&str>) -> String {
+    let step = |a: &str, v: &Value| -> String {
+        let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
+        let what = match a {
+            "act" => format!("{} {}", v["element_action"].as_str().or(v["action"].as_str().filter(|x| *x != "act")).unwrap_or("press"), s("id")),
+            "do" => s("text"),
+            "input" => match s("kind").as_str() {
+                "text" => format!("type \"{}\"", s("text")),
+                "key" => format!("press {}", s("combo")),
+                kind => format!("{kind} at {}, {}", v["x"], v["y"]),
+            },
+            "type" => format!("type \"{}\"", s("text")),
+            "key" => format!("press {}", s("combo")),
+            "click_text" => format!("click {}", s("text")),
+            other => other.to_string(),
+        };
+        what.trim().to_string()
+    };
+    let what = if action == "batch" {
+        input["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|st| st["confirm"] == true)
+            .map(|st| {
+                let (a, args) = batch_step(st);
+                step(&a, &args)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        step(action, input)
+    };
+    let what: String = what.chars().take(160).collect();
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("computer_use: {what}\n{}", r.chars().take(200).collect::<String>()),
+        None => format!("computer_use: {what}"),
+    }
+}
+
+/// The reply when the user declines a destructive step.
+pub fn declined_reply() -> Value {
+    let reply = json!({"ok": false, "code": "declined", "error": "The user declined this step.", "hint": "Do not retry it or try another way. Tell the user, and wait for their next message.", "delivery": "not_delivered"});
+    json!({"content": reply.to_string(), "isError": true})
+}
+
+/// Element actions `act` takes (docs/glide-engine.md, `act`).
+const ELEMENT_ACTIONS: [&str; 9] =
+    ["press", "set_value", "focus", "toggle", "select", "expand", "collapse", "scroll_into_view", "show_menu"];
+
+/// The engine request that resumes exactly the step a `needs_confirmation`
+/// reply gated, with `confirm: true`: the element by id (an `act`), the
+/// typed text or the key. `None` when the reply names no step that runs
+/// alone, such as a click at a point; then the caller repeats its own
+/// request with `confirm: true`.
+pub fn resume_gated(reply: &Value) -> Option<Value> {
+    if glide_native::code(reply) != "needs_confirmation" {
+        return None;
+    }
+    let step = reply["steps"].as_array()?.first()?;
+    let action = step["action"].as_str().unwrap_or("");
+    let id = step["id"].as_str().filter(|id| !id.is_empty());
+    let mut req = match (id, action) {
+        (Some(id), a) if ELEMENT_ACTIONS.contains(&a) => {
+            let mut act = json!({"op": "act", "id": id, "action": a});
+            if a == "set_value" {
+                act["value"] = step["value"].clone();
+            }
+            act
+        }
+        (_, "type") => json!({"op": "input", "kind": "text", "text": step["text"].as_str()?}),
+        (_, "key") => json!({"op": "input", "kind": "key", "combo": step["combo"].as_str().or(step["text"].as_str())?}),
+        _ => return None,
+    };
+    if let Some(rev) = reply.get("rev").filter(|r| r.is_u64()) {
+        req["rev"] = rev.clone();
+    }
+    req["confirm"] = json!(true);
+    Some(req)
+}
+
+/// `resume_gated` for the engine `request` that got `reply`: the resumed
+/// step keeps the gated request's `ghost` and `live` flags exactly (present
+/// or absent), so a gated ghost step never comes back as real input. An
+/// `act` or `input` also keeps its `rev` when the reply has none, so the
+/// confirmed step still fails as `stale` once the screen moved on. A `do`
+/// read the screen again, so its `rev` is older than the ids in the reply.
+pub fn resume_gated_for(request: &Value, reply: &Value) -> Option<Value> {
+    let mut req = resume_gated(reply)?;
+    if let Some(obj) = req.as_object_mut() {
+        for key in ["ghost", "live"] {
+            obj.remove(key);
+            if let Some(v) = request.get(key).filter(|v| v.is_boolean()) {
+                obj.insert(key.into(), v.clone());
+            }
+        }
+        let same_screen = matches!(request["op"].as_str().or(request["action"].as_str()), Some("act" | "input"));
+        if same_screen
+            && !obj.contains_key("rev")
+            && let Some(rev) = request.get("rev").filter(|r| r.is_u64())
+        {
+            obj.insert("rev".into(), rev.clone());
+        }
+    }
+    Some(req)
+}
+
+/// The `computer_use` action and arguments that resume a gated call once the
+/// user agrees: the exact gated step when the reply names one, else the same
+/// call with `confirm: true`. Either way the call's own `ghost` or `live`
+/// mode is kept.
+fn approved_retry(action: &str, input: &Value, reply: &Value) -> (String, Value) {
+    let mut request = input.clone();
+    request["op"] = json!(action);
+    let Some(retry) = resume_gated_for(&request, reply) else {
+        let mut args = input.clone();
+        args["confirm"] = json!(true);
+        return (action.to_string(), args);
+    };
+    let op = retry["op"].as_str().unwrap_or("act").to_string();
+    let mut args = retry.clone();
+    if op == "act" {
+        // The tool's shape: the element action travels as `element_action`.
+        args["element_action"] = retry["action"].clone();
+    }
+    args["action"] = json!(op);
+    (op, args)
+}
+
+/// The call without the model's `confirm`, on the call and on every batch
+/// step: only the user's answer in the permission prompt confirms.
+fn without_confirm(input: &Value) -> Value {
+    let mut out = input.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove("confirm");
+    }
+    for key in ["actions", "steps"] {
+        if let Some(steps) = out[key].as_array_mut() {
+            for st in steps {
+                if let Some(o) = st.as_object_mut() {
+                    o.remove("confirm");
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The step a batch stopped at for confirmation: its action, arguments and
+/// the engine's reply for it.
+fn gated_batch_step(input: &Value, reply: &Value) -> Option<(String, Value, Value)> {
+    let idx = reply["stopped_at"].as_u64()?;
+    let step = input["actions"].as_array().or(input["steps"].as_array())?.get(idx as usize)?;
+    let result = reply["results"].as_array()?.iter().find(|r| r["step"].as_u64() == Some(idx))?["result"].clone();
+    if glide_native::code(&result) != "needs_confirmation" {
+        return None;
+    }
+    let (act, args) = batch_step(step);
+    Some((act, args, result))
+}
+
+/// A `computer_use` call waiting for the user's answer in the permission
+/// prompt; see `VouyApp::computer_use_call`.
+struct PendingConfirm {
+    engine: std::sync::Arc<crate::engine::Engine>,
+    id: Value,
+    action: String,
+    input: Value,
+    /// The coding agent session, for its input lease.
+    sid: String,
+}
+
+static PENDING_CONFIRMS: std::sync::Mutex<Vec<(u64, PendingConfirm)>> = std::sync::Mutex::new(Vec::new());
+static NEXT_CONFIRM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Marks a permission prompt the app answers itself (not the engine).
+const LOCAL_CONFIRM_KEY: &str = "vouy_computer_confirm";
+
+/// The key of a permission prompt made by `computer_use_call`, from its
+/// `rpc_id`. `None` for the engine's own prompts.
+pub fn local_confirm_key(rpc_id: &Value) -> Option<u64> {
+    rpc_id.get(LOCAL_CONFIRM_KEY)?.as_u64()
+}
+
+/// Declines every `computer_use` call of session `sid` still waiting for
+/// the user's answer, and clears `permission` when it is such a prompt. For
+/// Stop and the end of a turn: a prompt left up could be approved later and
+/// run the step outside any turn, and it would make later gated calls
+/// decline without asking.
+pub fn decline_local_confirms(sid: &str, permission: &mut Option<crate::session::Permission>) {
+    if permission.as_ref().is_some_and(|p| local_confirm_key(&p.rpc_id).is_some()) {
+        *permission = None;
+    }
+    let declined = {
+        let mut list = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
+        drain_matching(&mut list, |p| p.sid == sid)
+    };
+    for pending in declined {
+        pending.engine.respond(pending.id, declined_reply());
+    }
+}
+
+/// Removes and returns the entries whose value matches, in order.
+fn drain_matching<T>(list: &mut Vec<(u64, T)>, mut matches: impl FnMut(&T) -> bool) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        if matches(&list[i].1) {
+            out.push(list.remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Runs or declines a `computer_use` call the user answered in the
+/// permission prompt. Runs off the UI thread.
+pub fn answer_local_confirm(key: u64, approved: bool) {
+    let pending = {
+        let mut list = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(i) = list.iter().position(|(k, _)| *k == key) else { return };
+        list.remove(i).1
+    };
+    std::thread::spawn(move || {
+        let reply = if approved { tool_reply_as(&pending.sid, &pending.action, &pending.input) } else { declined_reply() };
+        pending.engine.respond(pending.id, reply);
+    });
+}
+
+impl crate::app::VouyApp {
+    /// Runs one `computer_use` tool call from the coding agent. A destructive
+    /// step needs the user's approval in the app's permission prompt: a
+    /// single action the engine gates (`needs_confirmation`) asks, with the
+    /// engine's message that names the element, and then resumes exactly that
+    /// step. The model's own `confirm` never passes: it is removed and the
+    /// call runs, so the prompt appears only when the engine gates a step.
+    /// For a batch that claimed `confirm`, the gated step is asked about.
+    pub fn computer_use_call(
+        &mut self,
+        sid: String,
+        engine: std::sync::Arc<crate::engine::Engine>,
+        id: Value,
+        action: String,
+        input: Value,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let claimed = claims_confirm(&action, &input);
+        let input = if claimed { without_confirm(&input) } else { input };
+        cx.spawn(async move |this, cx| {
+            let (act, inp, owner) = (action.clone(), input.clone(), sid.clone());
+            let (reply, raw) = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = run_as(&owner, &act, &inp);
+                    (tool_reply_from(&act, raw.clone()), raw)
+                })
+                .await;
+            if glide_native::code(&raw) != "needs_confirmation" {
+                engine.respond(id, reply);
+                return;
+            }
+            // A batch says which step to rerun with confirm; the model does
+            // that, and the rerun (which claims confirm) asks here.
+            let retry = if action == "batch" {
+                claimed.then(|| gated_batch_step(&input, &raw)).flatten().map(|(act, args, step_reply)| approved_retry(&act, &args, &step_reply))
+            } else {
+                Some(approved_retry(&action, &input, &raw))
+            };
+            let Some((op, args)) = retry else {
+                engine.respond(id, reply);
+                return;
+            };
+            let subject = confirm_subject(&op, &args, raw["error"].as_str());
+            let pending = PendingConfirm { engine: engine.clone(), id: id.clone(), action: op, input: args, sid: sid.clone() };
+            let returned = this.update(cx, |app, cx| app.ask_computer_confirm(sid, pending, subject, cx));
+            if !matches!(returned, Ok(None)) {
+                engine.respond(id, reply);
+            }
+        })
+        .detach();
+    }
+
+    /// Shows the permission prompt for a pending `computer_use` call. Gives
+    /// the call back when the session is gone or already waits on another
+    /// prompt, so the caller answers it.
+    fn ask_computer_confirm(&mut self, sid: String, pending: PendingConfirm, subject: String, cx: &mut gpui::Context<Self>) -> Option<PendingConfirm> {
+        let Some(s) = self.sessions.get_mut(&sid).filter(|s| s.permission.is_none()) else {
+            return Some(pending);
+        };
+        let key = NEXT_CONFIRM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        s.permission = Some(crate::session::Permission {
+            rpc_id: json!({LOCAL_CONFIRM_KEY: key}),
+            engine: pending.engine.clone(),
+            title: crate::i18n::tr("Computer use"),
+            kind: "other".into(),
+            subject,
+            options: vec![
+                ("allow".into(), crate::i18n::tr("Allow once"), "allow_once".into()),
+                ("deny".into(), crate::i18n::tr("Deny"), "reject_once".into()),
+            ],
+            question: false,
+        });
+        PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner()).push((key, pending));
+        if crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
+            crate::config::play_attention_sound();
+        }
+        cx.notify();
+        None
+    }
+}
+
 /// The `libvouy/tool_call` result for one `computer_use` call. A screenshot
 /// small enough to send goes inline as an image (`"contentType": "rich"`),
 /// so the model needs no `read_file` round trip. Its path stays in the text.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tool_reply(action: &str, input: &Value) -> Value {
-    let mut reply = run(action, input);
+    tool_reply_from(action, run(action, input))
+}
+
+/// `tool_reply` for a reply `run` already made.
+fn tool_reply_from(action: &str, mut reply: Value) -> Value {
     fit_reply(&mut reply, MAX_REPLY_BYTES);
     let is_error = reply["ok"] != true;
     let Some(image) = latest_screenshot(action, &reply).and_then(|path| inline_image(&path)) else {
@@ -2076,25 +2579,76 @@ mod tests {
     }
 
     #[test]
-    fn wayland_input_avoids_xtest() {
-        // (input, tree, wayland)
-        assert!(super::ask_engine_for_input(true, true, false));
-        assert!(super::ask_engine_for_input(false, true, false));
-        assert!(!super::ask_engine_for_input(true, true, true));
-        assert!(!super::ask_engine_for_input(true, false, true));
-        assert!(super::ask_engine_for_input(false, true, true));
-        let mut act = json!({"op": "act", "id": "e2", "action": "press"});
-        super::ghost_where_input_misses(&mut act, true);
-        assert_eq!(act["ghost"], true);
-        let mut live = json!({"op": "do", "text": "type hi", "live": true});
-        super::ghost_where_input_misses(&mut live, true);
-        assert!(live.get("ghost").is_none());
-        let mut x11 = json!({"op": "do", "text": "type hi"});
-        super::ghost_where_input_misses(&mut x11, false);
-        assert!(x11.get("ghost").is_none());
-        let mut snap = json!({"op": "snapshot"});
-        super::ghost_where_input_misses(&mut snap, true);
-        assert!(snap.get("ghost").is_none());
+    fn wayland_input_goes_to_the_engine_portal() {
+        // (input, tree)
+        assert!(super::ask_engine_for_input(true, true));
+        assert!(super::ask_engine_for_input(false, true));
+        assert!(super::ask_engine_for_input(true, false));
+        assert!(!super::ask_engine_for_input(false, false));
+        // (input, tree, wayland): on Wayland the engine posts through the
+        // portal even while its probe says input is false.
+        assert!(super::engine_input_ok_for(true, false, false));
+        assert!(!super::engine_input_ok_for(false, true, false));
+        assert!(super::engine_input_ok_for(false, true, true));
+        assert!(!super::engine_input_ok_for(false, false, true));
+        // The portal's permission reply never goes on to the older daemon.
+        let permission = json!({"ok": false, "code": "permission", "error": "The desktop portal refused input."});
+        assert!(!super::legacy_after(&permission, false, false, true));
+        assert!(super::legacy_after(&permission, false, false, false));
+        let unsupported = json!({"ok": false, "code": "unsupported"});
+        assert!(super::legacy_after(&unsupported, false, false, true));
+    }
+
+    #[test]
+    fn the_overlay_comes_back_after_a_screenshot() {
+        assert_eq!(super::overlay_pause_request(true), json!({"op": "overlay", "pause": true}));
+        assert_eq!(super::overlay_pause_request(false), json!({"op": "overlay", "pause": false}));
+        let sent = std::cell::RefCell::new(Vec::new());
+        {
+            let _guard = super::OverlayPause::start(|pause| {
+                sent.borrow_mut().push(pause);
+                true
+            });
+            assert_eq!(*sent.borrow(), vec![true]);
+        }
+        assert_eq!(*sent.borrow(), vec![true, false]);
+        // A panic while the screenshot runs still shows the overlay again.
+        let sent = std::sync::Mutex::new(Vec::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::OverlayPause::start(|pause| {
+                sent.lock().unwrap().push(pause);
+                true
+            });
+            panic!("screenshot failed");
+        }));
+        assert_eq!(*sent.lock().unwrap(), vec![true, false]);
+        // A hide that was skipped (the engine was busy) sends no show.
+        let sent = std::cell::RefCell::new(Vec::new());
+        drop(super::OverlayPause::start(|pause| {
+            sent.borrow_mut().push(pause);
+            false
+        }));
+        assert_eq!(*sent.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn ghost_input_never_falls_back_to_real_input() {
+        let refusals = [
+            json!({"ok": false, "code": "unsupported", "error": "ghost input is not available on this system"}),
+            json!({"ok": false, "code": "permission"}),
+            json!({"ok": false, "code": "internal", "error": "engine"}),
+            json!({"ok": false}),
+        ];
+        for reply in &refusals {
+            for wayland in [false, true] {
+                assert!(!super::legacy_after(reply, true, false, wayland), "{reply}");
+                assert!(!super::legacy_after(reply, true, true, wayland), "{reply}");
+            }
+            assert!(super::legacy_after(reply, false, false, false), "{reply}");
+        }
+        // engine_request keeps the ghost flag, so native_input sees it.
+        let req = super::engine_request("input", &json!({"kind": "text", "text": "hi", "ghost": true}));
+        assert_eq!(req["ghost"], true);
     }
 
     #[test]
@@ -2144,6 +2698,8 @@ mod tests {
         let res = super::run_batch(&json!({"actions": [{"action": "wait", "ms": 10}, {"action": "wait", "ms": 0}]}));
         assert_eq!(res["ok"], true);
         assert_eq!(res["count"], 2);
+        // With no app to watch the engine's settle returns at once, so the
+        // wait falls back to sleeping.
         assert_eq!(res["results"][1]["result"]["waited_ms"], 10);
     }
 
@@ -2318,6 +2874,150 @@ mod tests {
         let mut batch = json!({"ok": true, "results": steps});
         super::fit_reply(&mut batch, super::MAX_REPLY_BYTES);
         assert!(batch.to_string().len() <= super::MAX_REPLY_BYTES);
+    }
+
+    #[test]
+    fn engine_actions_ask_to_settle_unless_told_not_to() {
+        let mut act = super::engine_request("act", &json!({"id": "e5"}));
+        super::add_settle(&mut act);
+        assert_eq!(act["settle"], true);
+        let mut off = super::engine_request("input", &json!({"kind": "text", "text": "x", "settle": false}));
+        super::add_settle(&mut off);
+        assert_eq!(off["settle"], false);
+        let mut snap = super::engine_request("snapshot", &json!({}));
+        super::add_settle(&mut snap);
+        assert!(snap.get("settle").is_none());
+        let ghost = super::engine_request("input", &json!({"kind": "click", "x": 1, "y": 2, "ghost": true}));
+        assert_eq!(ghost["ghost"], true);
+        assert_eq!(super::engine_request("snapshot", &json!({"ocr": "on"}))["ocr"], "on");
+    }
+
+    #[test]
+    fn wait_runs_without_a_fixed_sleep_when_the_engine_settles() {
+        let _latch = crate::glide_native::test_latch();
+        let reply = super::wait_for_settle(&json!({"action": "wait", "ms": 20}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(reply["waited_ms"].as_f64().unwrap() >= 20.0, "{reply}");
+    }
+
+    #[test]
+    fn user_active_refusals_tell_the_model_to_wait() {
+        let mut reply = json!({"ok": false, "code": "user_active", "error": "the user is acting"});
+        super::explain_refusal(&mut reply);
+        assert_eq!(reply["hint"], super::USER_ACTIVE_HINT);
+    }
+
+    #[test]
+    fn sparse_snapshots_are_read_again_with_ocr_once() {
+        let sparse = json!({"ok": true, "diff": false, "masked": false, "text": "APP: Game\n[e1] window \"Game\" @10,10"});
+        assert!(super::wants_ocr_retry(&sparse));
+        let ocr = json!({"ok": true, "text": "APP: Game\n[e2] text \"Play\" @20,20 [press] ocr"});
+        assert!(super::has_ocr_nodes(ocr["text"].as_str().unwrap()));
+        assert!(!super::wants_ocr_retry(&ocr));
+        assert!(!super::wants_ocr_retry(&json!({"ok": true, "masked": true, "text": ""})));
+        assert!(!super::wants_ocr_retry(&json!({"ok": true, "diff": true, "text": ""})));
+        let rich: String = (1..=6).map(|i| format!("[e{i}] button \"B{i}\" @1,1 [press]\n")).collect();
+        assert!(!super::wants_ocr_retry(&json!({"ok": true, "text": rich})));
+    }
+
+    #[test]
+    fn model_confirm_claims_need_the_users_ok() {
+        assert!(super::claims_confirm("act", &json!({"id": "e5", "confirm": true})));
+        assert!(!super::claims_confirm("act", &json!({"id": "e5"})));
+        let batch = json!({"actions": [{"action": "act", "id": "e1"}, {"action": "do", "text": "click send", "confirm": true}]});
+        assert!(super::claims_confirm("batch", &batch));
+        assert_eq!(super::confirm_subject("batch", &batch, None), "computer_use: click send");
+        let one = super::confirm_subject("act", &json!({"id": "e5", "element_action": "press"}), Some("\"Send\" sends a message. Confirm to continue."));
+        assert_eq!(one, "computer_use: press e5\n\"Send\" sends a message. Confirm to continue.");
+        assert_eq!(super::confirm_subject("input", &json!({"kind": "key", "combo": "enter"}), None), "computer_use: press enter");
+        let declined: serde_json::Value = serde_json::from_str(super::declined_reply()["content"].as_str().unwrap()).unwrap();
+        assert_eq!(declined["code"], "declined");
+        assert_eq!(super::local_confirm_key(&json!({"vouy_computer_confirm": 7})), Some(7));
+        assert_eq!(super::local_confirm_key(&json!(12)), None);
+    }
+
+    #[test]
+    fn a_gated_step_resumes_exactly() {
+        let press = json!({"ok": false, "code": "needs_confirmation", "error": "Send?", "steps": [{"action": "press", "id": "e5"}], "rev": 4});
+        assert_eq!(super::resume_gated(&press), Some(json!({"op": "act", "id": "e5", "action": "press", "rev": 4, "confirm": true})));
+        let set = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "set_value", "id": "e2", "value": "delete"}]});
+        assert_eq!(super::resume_gated(&set).unwrap()["value"], "delete");
+        let typed = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "type", "text": "delete"}]});
+        assert_eq!(super::resume_gated(&typed), Some(json!({"op": "input", "kind": "text", "text": "delete", "confirm": true})));
+        let key = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "key", "text": "enter"}]});
+        assert_eq!(super::resume_gated(&key).unwrap()["combo"], "enter");
+        // A click at a point names the element under it, which `act` can't take.
+        let click = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "click", "id": "e3"}]});
+        assert_eq!(super::resume_gated(&click), None);
+        assert_eq!(super::resume_gated(&json!({"ok": true})), None);
+
+        let (op, args) = super::approved_retry("do", &json!({"action": "do", "text": "click send"}), &press);
+        assert_eq!(op, "act");
+        assert_eq!(args["element_action"], "press");
+        assert_eq!(args["confirm"], true);
+        assert_eq!(super::engine_request("act", &args)["action"], "press");
+        let (op, args) = super::approved_retry("input", &json!({"action": "input", "kind": "click", "x": 5, "y": 6}), &click);
+        assert_eq!(op, "input");
+        assert_eq!((args["x"].clone(), args["confirm"].clone()), (json!(5), json!(true)));
+    }
+
+    #[test]
+    fn a_claimed_confirm_is_removed_and_the_gated_batch_step_is_asked() {
+        let call = json!({"action": "batch", "confirm": true, "actions": [
+            {"action": "act", "id": "e1", "element_action": "focus"},
+            {"action": "act", "id": "e41", "element_action": "press", "confirm": true, "ghost": true},
+        ]});
+        assert!(super::claims_confirm("batch", &call));
+        let clean = super::without_confirm(&call);
+        assert!(!super::claims_confirm("batch", &clean));
+        assert!(clean.get("confirm").is_none());
+        assert_eq!(clean["actions"][1]["ghost"], true);
+        let single = super::without_confirm(&json!({"action": "act", "id": "e41", "confirm": true}));
+        assert!(!super::claims_confirm("act", &single));
+        // The engine gated step 1: the prompt names that step and resumes it.
+        let gated = json!({"ok": false, "code": "needs_confirmation", "error": "\"Delete account\" deletes data. Confirm to continue.", "steps": [{"action": "press", "id": "e41"}]});
+        let reply = json!({"ok": false, "code": "needs_confirmation", "stopped_at": 1, "error": gated["error"], "results": [
+            {"step": 0, "action": "act", "result": {"ok": true}},
+            {"step": 1, "action": "act", "result": gated},
+        ]});
+        let (act, args, step_reply) = super::gated_batch_step(&clean, &reply).unwrap();
+        let (op, retry) = super::approved_retry(&act, &args, &step_reply);
+        assert_eq!(op, "act");
+        assert_eq!((retry["id"].clone(), retry["confirm"].clone(), retry["ghost"].clone()), (json!("e41"), json!(true), json!(true)));
+        assert!(super::confirm_subject(&op, &retry, reply["error"].as_str()).contains("Delete account"));
+        assert!(super::gated_batch_step(&clean, &json!({"ok": false, "code": "halted", "stopped_at": 0, "results": []})).is_none());
+    }
+
+    #[test]
+    fn stop_declines_only_that_sessions_waiting_confirms() {
+        let mut list = vec![(1, "a"), (2, "b"), (3, "a")];
+        assert_eq!(super::drain_matching(&mut list, |sid| *sid == "a"), vec!["a", "a"]);
+        assert_eq!(list, vec![(2, "b")]);
+        assert!(super::drain_matching(&mut list, |sid| *sid == "a").is_empty());
+    }
+
+    #[test]
+    fn a_resumed_step_keeps_the_gated_mode_and_rev() {
+        let key = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "key", "text": "enter"}]});
+        // A gated ghost key comes back as ghost input, never as Live input.
+        let gated = json!({"op": "input", "kind": "key", "combo": "enter", "ghost": true, "rev": 7});
+        let resumed = super::resume_gated_for(&gated, &key).unwrap();
+        assert_eq!(resumed, json!({"op": "input", "kind": "key", "combo": "enter", "ghost": true, "rev": 7, "confirm": true}));
+        // No flag on the gated request: none on the resumed one.
+        let plain = super::resume_gated_for(&json!({"op": "input", "kind": "key", "combo": "enter"}), &key).unwrap();
+        assert!(plain.get("ghost").is_none() && plain.get("live").is_none() && plain.get("rev").is_none());
+        let live = super::resume_gated_for(&json!({"op": "input", "kind": "key", "combo": "enter", "live": true}), &key).unwrap();
+        assert_eq!((live["live"].clone(), live.get("ghost").is_none()), (json!(true), true));
+        // A `do` keeps its mode but not its older rev; the reply's rev wins.
+        let press = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "press", "id": "e5"}]});
+        let from_do = super::resume_gated_for(&json!({"op": "do", "text": "click delete", "ghost": true, "rev": 3}), &press).unwrap();
+        assert_eq!(from_do, json!({"op": "act", "id": "e5", "action": "press", "ghost": true, "confirm": true}));
+        let with_rev = json!({"ok": false, "code": "needs_confirmation", "steps": [{"action": "press", "id": "e5"}], "rev": 9});
+        assert_eq!(super::resume_gated_for(&json!({"op": "act", "id": "e5", "rev": 2}), &with_rev).unwrap()["rev"], 9);
+        // The coding agent's approved retry keeps its mode too.
+        let (_, args) = super::approved_retry("do", &json!({"action": "do", "text": "click send", "ghost": true}), &press);
+        assert_eq!(args["ghost"], true);
+        assert_eq!(super::engine_request("act", &args)["ghost"], true);
     }
 
     #[test]
@@ -2543,5 +3243,39 @@ mod tests {
         assert!(super::inline_image(&text.to_string_lossy()).is_none());
         assert!(super::inline_image(&dir.join("missing.png").to_string_lossy()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live: gtk3-widget-factory under Xvfb with AT-SPI. Checks that the
+    /// app reads the engine's real settle, takeover and overlay replies,
+    /// and that `wait` goes through settle instead of a fixed sleep.
+    #[test]
+    #[ignore]
+    fn live_gtk_settle_takeover_overlay() {
+        use crate::glide_native as g;
+        let snap = super::native_snapshot(&json!({}));
+        eprintln!("snapshot: ok={} via={} ms={}", snap["ok"], snap["via"], snap["ms"]);
+        assert_eq!(snap["ok"], true, "{snap}");
+        let settle = g::call(&g::settle_request(300)).unwrap();
+        eprintln!("settle: {settle}");
+        assert!(g::settle_info(&settle).is_some(), "{settle}");
+        let wait = super::wait_for_settle(&json!({"ms": 300}));
+        eprintln!("wait: {wait}");
+        assert_eq!(wait["ok"], true);
+        let mut req = json!({"op": "do", "text": "select Otto", "ghost": true});
+        super::add_settle(&mut req);
+        let acted = g::call(&req).unwrap();
+        eprintln!("do+settle: {acted}");
+        assert_eq!(acted["ok"], true, "{acted}");
+        eprintln!("settle_info={:?} user={:?}", g::settle_info(&acted), g::user_activity(&acted));
+        assert!(g::set_yield_to_user(true));
+        g::reset_takeovers();
+        let user = g::takeover();
+        eprintln!("takeover: {user:?}");
+        assert!(user.is_some());
+        let overlay = g::call(&g::overlay_request(0x2563eb, 0x0a0e17, 0xf0f4fa, true)).unwrap();
+        eprintln!("overlay: {overlay} active={}", g::overlay_active_for_test(&overlay));
+        assert_eq!(overlay["ok"], true, "{overlay}");
+        let ocr = g::call(&json!({"op": "snapshot", "ocr": "on", "max_nodes": 300})).unwrap();
+        eprintln!("ocr snapshot: ok={} code={} ocr_nodes={}", ocr["ok"], ocr["code"], super::has_ocr_nodes(ocr["text"].as_str().unwrap_or("")));
     }
 }

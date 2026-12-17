@@ -18,6 +18,8 @@ case "$(uname -s)" in
     cp "$APP_DIR/target/release/vouy-app" "$BUNDLE/Contents/MacOS/Vouy"
     cp "$APP_DIR"/assets/licenses/*.txt "$BUNDLE/Contents/Resources/"
     cp "$ROOT/LICENSE" "$ROOT"/LICENSES/*.txt "$BUNDLE/Contents/Resources/"
+    # The Glide capsule draws its label in Geist when the font is in the bundle.
+    cp "$APP_DIR/assets/fonts/Geist-Medium.ttf" "$BUNDLE/Contents/Resources/"
     node "$ROOT/scripts/check-release.mjs" "$BUNDLE/Contents/Resources/"
     ICONSET="$(mktemp -d)/AppIcon.iconset"
     mkdir -p "$ICONSET"

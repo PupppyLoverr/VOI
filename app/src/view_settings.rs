@@ -1261,6 +1261,7 @@ impl VouyApp {
             features.extend(self.glide_rows(cx));
         }
         out.push(self.group("Features", features, cx));
+        out.push(self.voice_local_group(cx));
         out.push(self.route_group(cx));
         let on = config::notifications();
         out.push(self.group(
@@ -1308,6 +1309,7 @@ impl VouyApp {
                 let rm = crate::config::reduced_motion_enabled();
                 self.row(tr("Reduced motion"), Some(tr("Pause automatic character motion and reduce transitions")), toggle("reduced-motion", rm, cx).on_click(cx.listener(move |_, _, _, cx| {
                     crate::config::set_reduced_motion_enabled(!rm);
+                    crate::glide_native::sync_overlay(Theme::get(cx), !rm || cx.reduce_motion());
                     cx.notify();
                 })).into_any_element(), cx).into_any_element()
             }],
@@ -1496,6 +1498,7 @@ impl VouyApp {
             let srv_on = crate::remote_server::is_running();
             let port = crate::remote_server::server_port();
             let rc_on = crate::remote_server::remote_control_enabled();
+            let glide_remote_on = crate::remote_server::glide_remote_enabled();
             let tools = crate::remote_server::detect_tunnel_tools();
             let tun_url = crate::remote_server::tunnel_url();
             let srv_sub = if srv_on {
@@ -1561,6 +1564,18 @@ impl VouyApp {
                     cx,
                 )
                 .into_any_element(),
+                self.row(
+                    tr("Glide from paired devices"),
+                    Some(tr("Let paired devices read this computer's screen as text and act on it with Glide.")),
+                    toggle("remote-glide", glide_remote_on, cx)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::remote_server::set_glide_remote_enabled(!glide_remote_on);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
                 div()
                     .py(px(10.))
                     .flex()
@@ -1595,9 +1610,14 @@ impl VouyApp {
                     Some(tr("256-bit cryptographic token for pairing mobile or web clients (AES-256-GCM + salted auth).")),
                     button("remote-passkey", tr("Generate & copy"), false, cx)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let tok = crate::remote_server::generate_passkey_token();
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(tok));
-                            this.done(Ok(()), "Passkey token copied", false, cx);
+                            // A failed token is never copied: the error shows instead.
+                            match crate::remote_server::try_generate_passkey_token() {
+                                Ok(tok) => {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(tok));
+                                    this.done(Ok(()), "Passkey token copied", false, cx);
+                                }
+                                Err(e) => this.done(Err(e), "", false, cx),
+                            }
                         }))
                         .into_any_element(),
                     cx,
@@ -2365,14 +2385,48 @@ impl VouyApp {
                 None,
                 toggle("glide-ghost", ghost, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        config::set_glide_ghost_mode(!ghost);
-                        this.glide.ghost = !ghost;
-                        cx.notify();
+                        let mode = if ghost { crate::glide_ui::GlideMode::Live } else { crate::glide_ui::GlideMode::Ghost };
+                        this.set_glide_mode(mode, cx);
                     }))
                     .into_any_element(),
                 cx,
             )
             .into_any_element(),
+            {
+                let auto = config::glide_auto_ghost();
+                self.icon_row(
+                    "desktop-action",
+                    tr("Switch to Ghost when I'm busy"),
+                    Some(tr("If you take back the mouse or keyboard twice in 20 seconds, Glide moves to Ghost mode instead of asking.")),
+                    None,
+                    toggle("glide-auto-ghost", auto, cx)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            config::set_glide_auto_ghost(!auto);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element()
+            },
+            {
+                let web = config::glide_web() == "auto";
+                self.icon_row(
+                    "globe",
+                    tr("Read browser pages"),
+                    Some(tr("In Chrome, Edge, Brave and other Chromium browsers with remote debugging on, Glide reads the page itself and clicks without moving your pointer.")),
+                    None,
+                    toggle("glide-web", web, cx)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            config::set_glide_web(if web { "off" } else { "auto" });
+                            crate::glide_native::sync_web();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element()
+            },
         ]
     }
 
@@ -2451,7 +2505,8 @@ impl VouyApp {
                                         .text_color(t.faint)
                                         .child(scope_label)
                                         .child("·")
-                                        .child(row.category),
+                                        // A stored Glide shortcut reads as one, not as its category key.
+                                        .child(if row.category == crate::glide_macro::CATEGORY { tr("Glide shortcut") } else { row.category }),
                                 ),
                         )
                         .child(
@@ -2602,4 +2657,154 @@ impl VouyApp {
             )
             .into_any_element()
     }
+}
+
+// On-device voice (voice_local): install, engine choice, voice model and
+// Glide's voice. Everything here runs on this computer.
+impl VouyApp {
+    fn voice_local_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let supported = crate::voice_local::supported();
+        let installed = crate::voice_local::installed();
+        let p = crate::voice_local::install_progress();
+        let mb = |b: u64| (b + 500_000) / 1_000_000;
+        let status = if !supported {
+            tr("Not available for this computer yet.")
+        } else if p.active {
+            let pct = if p.total > 0 { p.done * 100 / p.total } else { 0 };
+            format!("{} {pct}%", p.step)
+        } else if let Some(e) = p.error.clone() {
+            crate::tf!("Install failed: {e}", e = e)
+        } else if installed {
+            let tm = crate::voice_local::timings();
+            let mut s = crate::tf!("Installed. Uses {mb} MB on disk. Nothing leaves this computer.", mb = mb(crate::voice_local::disk_use_cached()));
+            if tm.first_audio_ms > 0.0 {
+                s.push(' ');
+                s.push_str(&crate::tf!("Last reply started in {ms} ms.", ms = tm.first_audio_ms.round() as i64));
+            }
+            if tm.stt_ms > 0.0 {
+                s.push(' ');
+                s.push_str(&crate::tf!("Last transcript took {ms} ms.", ms = tm.stt_ms.round() as i64));
+            }
+            s
+        } else {
+            crate::tf!("Speech to text and voice replies run on this computer. Download about {mb} MB.", mb = mb(crate::voice_local::fetch::download_size()))
+        };
+        let action: AnyElement = if !supported {
+            div().into_any_element()
+        } else if p.active {
+            spinner("vl-spin", 16., t.muted).into_any_element()
+        } else if installed {
+            button("vl-remove", tr("Remove"), false, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let res = crate::voice_local::remove();
+                    this.done(res, "On-device voice removed", false, cx);
+                }))
+                .into_any_element()
+        } else {
+            button("vl-install", tr("Install"), true, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    crate::voice_local::start_install();
+                    this.watch_voice_install(cx);
+                }))
+                .into_any_element()
+        };
+        let mut rows = vec![self.row(tr("On-device voice (Vouy)"), Some(status), action, cx).into_any_element()];
+        if installed && !p.active {
+            let engine = config::voice_engine();
+            let engines = voice_seg(&t).children([("auto", "Auto"), ("local", "On-device"), ("system", "System")].map(|(key, label)| {
+                voice_seg_item(SharedString::from(format!("vl-engine-{key}")), tr(label), engine == key, &t)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        config::set_voice_engine(key);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+            let engine_sub = if cfg!(target_os = "macos") {
+                tr("Auto keeps Apple speech on this Mac.")
+            } else {
+                tr("Auto uses on-device voice. System uses the older voice setup.")
+            };
+            rows.push(self.row(tr("Voice engine"), Some(engine_sub), engines.into_any_element(), cx).into_any_element());
+            let model = config::voice_local_tts();
+            let models = voice_seg(&t).children([("piper", "Piper"), ("kokoro", "Kokoro")].map(|(key, label)| {
+                voice_seg_item(SharedString::from(format!("vl-model-{key}")), tr(label), model == key, &t)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        crate::voice_local::set_tts_model(key);
+                        if !crate::voice_local::installed() {
+                            crate::voice_local::start_install();
+                            this.watch_voice_install(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+            rows.push(self.row(tr("Voice model"), Some(tr("Piper is fast. Kokoro sounds more natural but is slower.")), models.into_any_element(), cx).into_any_element());
+            let sid = config::voice_local_speaker();
+            let count = crate::voice_local::speaker_count();
+            let step = move |d: i32| {
+                let next = (sid + d).rem_euclid(count.max(1));
+                config::set_voice_local_speaker(next);
+                crate::voice_local::speak_as(&tr("Hi, I am Glide. My voice runs on this computer."), next);
+            };
+            // Plain buttons: none of these is a selected option.
+            let voices = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(button("vl-voice-prev", tr("Previous"), false, cx).h(px(28.)).text_size(px(12.5)).on_click(cx.listener(move |_, _, _, cx| {
+                    step(-1);
+                    cx.notify();
+                })))
+                .child(button("vl-voice-next", tr("Next"), false, cx).h(px(28.)).text_size(px(12.5)).on_click(cx.listener(move |_, _, _, cx| {
+                    step(1);
+                    cx.notify();
+                })))
+                .child(button("vl-voice-test", tr("Test"), false, cx).h(px(28.)).text_size(px(12.5)).on_click(cx.listener(move |_, _, _, cx| {
+                    step(0);
+                    cx.notify();
+                })));
+            rows.push(self.row(tr("Glide's voice"), Some(crate::voice_local::speaker_name(sid)), voices.into_any_element(), cx).into_any_element());
+        }
+        self.group("On-device voice", rows, cx)
+    }
+
+    /// Repaints settings while an on-device voice install runs.
+    fn watch_voice_install(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                let active = crate::voice_local::install_progress().active;
+                if this.update(cx, |_, cx| cx.notify()).is_err() || !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// The segmented control used for the on-device voice choices, in the same
+/// style as the Glide screenshots row: a tinted track with the chosen item
+/// filled.
+fn voice_seg(t: &Theme) -> gpui::Div {
+    div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.hover)
+}
+
+fn voice_seg_item(id: SharedString, label: String, on: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
+    let t = *t;
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .text_color(if on { t.text } else { t.muted })
+        .when(on, |d| d.bg(t.selected))
+        .hover(move |s| s.text_color(t.text))
+        .child(label)
 }

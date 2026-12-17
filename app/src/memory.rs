@@ -7,6 +7,24 @@ pub use crate::db::MemoryRow;
 
 static MIGRATED: OnceLock<()> = OnceLock::new();
 
+/// Memory categories kept out of every prompt, the greeting and the model's
+/// `memory_manage` tool. Glide shortcuts live here: their row is only the
+/// user's on/off switch in Settings.
+pub const HIDDEN_CATEGORIES: &[&str] = &[crate::glide_macro::CATEGORY];
+
+/// True for a row no model may read or change.
+pub fn is_hidden(row: &MemoryRow) -> bool {
+    HIDDEN_CATEGORIES.contains(&row.category.as_str())
+}
+
+fn hidden_category(category: &str) -> bool {
+    HIDDEN_CATEGORIES.contains(&category.trim())
+}
+
+fn hidden_id(id: i64) -> bool {
+    crate::db::list_memories().iter().any(|r| r.id == id && is_hidden(r))
+}
+
 pub fn enabled() -> bool {
     crate::db::pref("memory_enabled").and_then(|v| v.as_bool()).unwrap_or(true)
 }
@@ -100,6 +118,9 @@ pub fn add(scope: &str, project_path: &str, category: &str, content: &str, tags:
     };
     let proj = if scope_norm == "project" { project_path.trim() } else { "" };
     let cat = if category.trim().is_empty() { "note" } else { category.trim() };
+    if hidden_category(cat) {
+        return Err(format!("The \"{cat}\" category is reserved."));
+    }
     if let Some(row)=crate::db::list_memories().into_iter().find(|r| r.scope==scope_norm && r.project_path==proj
         && r.category==cat && r.content.trim().eq_ignore_ascii_case(clean)) {return Ok(row);}
     crate::db::add_memory(scope_norm, proj, cat, clean, tags.trim())
@@ -157,7 +178,7 @@ pub fn retrieve_relevant(rows: &[MemoryRow], cwd: &str, query: &str, max_items: 
     let q_tokens = tokenize(query);
     let mut scored: Vec<(i32, &MemoryRow)> = rows
         .iter()
-        .filter(|r| r.enabled)
+        .filter(|r| r.enabled && !is_hidden(r))
         .filter(|r| r.scope == "global" || (!cwd.is_empty() && r.project_path == cwd))
         .map(|r| {
             let mut score: i32 = if r.scope == "project" { 4 } else { 1 };
@@ -219,6 +240,7 @@ pub fn run_tool(args: &Value, cwd: &str) -> Result<String, String> {
             let scope_filter = args["scope"].as_str().unwrap_or("");
             let rows: Vec<Value> = list_all()
                 .into_iter()
+                .filter(|r| !is_hidden(r))
                 .filter(|r| scope_filter.is_empty() || r.scope == scope_filter)
                 .filter(|r| r.scope == "global" || r.project_path == cwd || scope_filter == "all")
                 .take(40)
@@ -258,12 +280,19 @@ pub fn run_tool(args: &Value, cwd: &str) -> Result<String, String> {
         "update" => {
             let id = args["id"].as_i64().ok_or("Missing memory id")?;
             let content = args["content"].as_str().unwrap_or("");
+            if hidden_id(id) || args["category"].as_str().is_some_and(hidden_category) {
+                return Err(format!("Memory #{id} can only be changed in Settings."));
+            }
             update(id, content, args["category"].as_str(), args["tags"].as_str())?;
             Ok(format!("Updated memory #{id}."))
         }
         "toggle" => {
             let id = args["id"].as_i64().ok_or("Missing memory id")?;
             let on = args["enabled"].as_bool().unwrap_or(true);
+            // Only the user turns a Glide shortcut back on.
+            if on && hidden_id(id) {
+                return Err(format!("Memory #{id} can only be turned on in Settings."));
+            }
             set_item_enabled(id, on)?;
             Ok(format!("Memory #{id} {}.", if on { "enabled" } else { "disabled" }))
         }
@@ -342,5 +371,24 @@ mod tests {
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].id, 2);
         assert_eq!(picked[1].id, 1);
+    }
+
+    #[test]
+    fn glide_shortcuts_never_reach_prompts() {
+        let row = MemoryRow {
+            id: 9,
+            scope: "global".into(),
+            project_path: "".into(),
+            category: crate::glide_macro::CATEGORY.into(),
+            content: "Glide shortcut: \"export the invoice\" in Firefox: press Export PDF.".into(),
+            tags: "glide".into(),
+            enabled: true,
+            created_ms: 50,
+            updated_ms: 50,
+        };
+        assert!(is_hidden(&row));
+        let picked = retrieve_relevant(&[row], "", "export the invoice firefox glide shortcut", 5, 2000);
+        assert!(picked.is_empty());
+        assert!(hidden_category(" glide_macro "));
     }
 }

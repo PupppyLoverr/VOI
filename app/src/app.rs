@@ -219,6 +219,14 @@ impl VouyApp {
         })
         .detach();
         cx.set_global(crate::markdown::LinkRequest(None, 0));
+        // The engine's on-screen agent cursor follows the theme (Linux, Windows).
+        crate::glide_native::sync_overlay(crate::theme::Theme::get(cx), cx.reduce_motion() || crate::config::reduced_motion_enabled());
+        // Browser pages through CDP, and Vouy's own browser profile.
+        crate::glide_native::sync_web();
+        cx.observe_global::<crate::theme::Theme>(|_, cx| {
+            crate::glide_native::sync_overlay(crate::theme::Theme::get(cx), cx.reduce_motion() || crate::config::reduced_motion_enabled());
+        })
+        .detach();
         cx.defer_in(window, |app, _, cx| {
             app.start_tray(cx);
             if crate::update::auto() {
@@ -983,6 +991,9 @@ impl VouyApp {
                     s.running = false;
                     s.recovery = None;
                     crate::computer::hide_overlay();
+                    // The turn is over: its computer use lets go of the input lease.
+                    crate::computer::release_lease(&sid);
+                    crate::computer::decline_local_confirms(&sid, &mut s.permission);
                     if let Some(st) = s.started {
                         let u = s.turn_user;
                         s.turn_secs.insert(u, st.elapsed().as_secs());
@@ -1844,6 +1855,9 @@ impl VouyApp {
         crate::computer::hide_overlay();
         if let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) {
             s.queue.clear();
+            // A computer use step waiting for the user is declined, not left
+            // up to be approved after the stop.
+            crate::computer::decline_local_confirms(&s.id, &mut s.permission);
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
         }
         cx.notify();
@@ -1988,6 +2002,12 @@ impl VouyApp {
     pub fn answer(&mut self, option: Option<String>, cx: &mut Context<Self>) {
         let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
         if let Some(p) = s.permission.take() {
+            // A computer use step the app itself asked about.
+            if let Some(key) = crate::computer::local_confirm_key(&p.rpc_id) {
+                crate::computer::answer_local_confirm(key, option.as_deref() == Some("allow"));
+                cx.notify();
+                return;
+            }
             let outcome = match option {
                 Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
                 None => json!({"outcome": {"outcome": "cancelled"}}),
@@ -2044,6 +2064,12 @@ impl VouyApp {
                         diffs: vec![],
                         locations: vec![],
                     };
+                    // A computer use prompt still up is declined first, so
+                    // its waiting call is answered, not orphaned.
+                    if let Some(key) = s.permission.as_ref().and_then(|p| crate::computer::local_confirm_key(&p.rpc_id)) {
+                        s.permission = None;
+                        crate::computer::answer_local_confirm(key, false);
+                    }
                     s.permission = Some(Permission {
                         rpc_id: id,
                         engine: s.engine.clone(),
@@ -2223,13 +2249,11 @@ impl VouyApp {
                         .detach();
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("computer_use") {
                     let engine = s.engine.clone();
+                    let sid = s.id.clone();
                     let action = params["input"]["action"].as_str().unwrap_or("").to_string();
                     let input = params["input"].clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            engine.respond(id, crate::computer::tool_reply(&action, &input));
-                        })
-                        .detach();
+                    // Destructive steps wait for the user's OK in the permission prompt.
+                    self.computer_use_call(sid, engine, id, action, input, cx);
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("bg_task") {
                     let engine = s.engine.clone();
                     let action = params["input"]["action"].as_str().unwrap_or("list").to_string();
@@ -2289,12 +2313,18 @@ impl VouyApp {
                 }
             }
             Incoming::Exited(tail) => {
+                if let Some(id) = &owner {
+                    // The engine is gone: its computer use lets go of the input lease.
+                    crate::computer::release_lease(id);
+                }
                 if let Some(s) = owner.and_then(|id| self.sessions.get_mut(&id))
                     && s.running
                 {
                     s.running = false;
                     s.recovery = None;
                     crate::computer::hide_overlay();
+                    let sid = s.id.clone();
+                    crate::computer::decline_local_confirms(&sid, &mut s.permission);
                     if let Some(st) = s.started {
                         let u = s.turn_user;
                         s.turn_secs.insert(u, st.elapsed().as_secs());

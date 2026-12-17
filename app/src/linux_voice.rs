@@ -80,10 +80,26 @@ fn daemon_script() -> PathBuf {
 }
 
 pub fn models_installed() -> bool {
-    python_bin().is_file() && model_onnx().is_file() && voices_bin().is_file()
+    crate::voice_local::active() || (python_bin().is_file() && model_onnx().is_file() && voices_bin().is_file())
+}
+
+/// True when the Python Kokoro + Whisper stack is the one in use (on-device
+/// Vouy voice is not active).
+fn legacy() -> bool {
+    !crate::voice_local::active()
 }
 
 pub fn install_status() -> InstallStatus {
+    // Installs now fetch the on-device Vouy voice (no Python needed).
+    if crate::voice_local::supported() {
+        let p = crate::voice_local::install_progress();
+        let pct = if p.total > 0 { p.done * 100 / p.total } else { 0 };
+        return InstallStatus {
+            installing: p.active,
+            step: if p.active { format!("{} {pct}%", p.step) } else { p.step },
+            error: p.error,
+        };
+    }
     install_lock().lock().unwrap().clone()
 }
 
@@ -155,6 +171,10 @@ for line in sys.stdin:
 "#;
 
 pub fn start_install_models() {
+    if crate::voice_local::supported() {
+        crate::voice_local::start_install();
+        return;
+    }
     {
         let mut st = install_lock().lock().unwrap();
         if st.installing {
@@ -331,10 +351,15 @@ fn daemon_call(req: Value) -> Result<Value, String> {
 }
 
 pub fn voice_state() -> LinuxVoiceState {
+    if !legacy() {
+        let v = crate::voice_local::state();
+        return LinuxVoiceState { listening: v.listening, speaking: v.speaking, level: v.level, text: v.text, last_speech_ms: v.last_speech_ms, has_error: v.has_error };
+    }
     state_lock().lock().unwrap().clone()
 }
 
 pub fn clear_transcript() {
+    crate::voice_local::clear_transcript();
     let mut st = state_lock().lock().unwrap();
     st.text.clear();
     st.last_speech_ms = 0;
@@ -342,6 +367,7 @@ pub fn clear_transcript() {
 }
 
 pub fn stop_speaking() {
+    crate::voice_local::stop_speaking();
     if let Some(mut c) = speak_child_lock().lock().unwrap().take() {
         let _ = c.kill();
         let _ = c.wait();
@@ -350,6 +376,10 @@ pub fn stop_speaking() {
 }
 
 pub fn speak(text: &str) {
+    if !legacy() {
+        crate::voice_local::speak(text);
+        return;
+    }
     let text = text.trim().to_string();
     if text.is_empty() {
         return;
@@ -416,6 +446,7 @@ pub fn speak(text: &str) {
 }
 
 pub fn stop_listening() {
+    crate::voice_local::stop_listening();
     LISTEN_ACTIVE.store(false, Ordering::SeqCst);
     let mut st = state_lock().lock().unwrap();
     st.listening = false;
@@ -443,6 +474,10 @@ fn write_pcm16_wav(path: &std::path::Path, pcm: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn start_listening() {
+    if !legacy() {
+        crate::voice_local::start_listening();
+        return;
+    }
     if !models_installed() {
         let mut st = state_lock().lock().unwrap();
         st.has_error = true;

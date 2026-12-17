@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import CoreGraphics
+import CoreText
 import Foundation
 
 private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -325,6 +326,216 @@ private final class GlideSpaceView: NSView {
     }
 }
 
+/// The round Stop button: a filled circle with a small square. Ink follows
+/// the system appearance (dark on light, light on dark).
+private final class GlideStopView: NSView {
+    var onClick: (() -> Void)?
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.setFill()
+        NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1)).fill()
+        NSColor.windowBackgroundColor.setFill()
+        let side: CGFloat = 10
+        let square = NSRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
+        NSBezierPath(roundedRect: square, xRadius: 2.5, yRadius: 2.5).fill()
+    }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+}
+
+/// The status capsule shown while Glide works: the Vouy mark floating above
+/// a pill with the task in a few words and a round Stop button. It sits near
+/// the top centre of the screen and never takes focus.
+/// Vouy's own colours and font for the native Glide parts. The app may
+/// send its theme's accent and warn colours ("colors" in the models JSON);
+/// without them the Vouy defaults are used: the text colour as the accent
+/// (Graphite and Paper) and Vouy's warn, darker in light mode so small text
+/// stays readable.
+enum GlideTheme {
+    static var accent: NSColor?
+    static var warnColor: NSColor?
+
+    static var dot: NSColor { accent ?? .labelColor }
+
+    static var warn: NSColor {
+        if let w = warnColor { return w }
+        return NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return dark ? hex(0xfbbf24) : hex(0x92400e)
+        }
+    }
+
+    static func hex(_ v: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: 1)
+    }
+
+    /// "#rrggbb" or nil.
+    static func parse(_ any: Any?) -> NSColor? {
+        guard var s = any as? String else { return nil }
+        if s.hasPrefix("#") { s.removeFirst() }
+        guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
+        return hex(v)
+    }
+
+    static func apply(_ info: [String: Any]) {
+        let colors = info["colors"] as? [String: Any] ?? [:]
+        accent = parse(colors["accent"])
+        warnColor = parse(colors["warn"])
+    }
+
+    private static var registered = false
+
+    /// Geist Medium when it can be found (installed, or shipped in the
+    /// bundle's Resources), else the system font.
+    static func font(size: CGFloat) -> NSFont {
+        if let f = NSFont(name: "Geist-Medium", size: size) { return f }
+        if !registered {
+            registered = true
+            if let url = Bundle.main.url(forResource: "Geist-Medium", withExtension: "ttf") {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            }
+            if let f = NSFont(name: "Geist-Medium", size: size) { return f }
+        }
+        return NSFont.systemFont(ofSize: size, weight: .medium)
+    }
+}
+
+private final class GlideCapsule {
+    static let shared = GlideCapsule()
+    private let width: CGFloat = 320
+    private let height: CGFloat = 108
+    private let pillWidth: CGFloat = 280
+    private let pillHeight: CGFloat = 44
+    private var panel: NSPanel?
+    private var markView: NSImageView?
+    private var dot: NSView?
+    private var text: NSTextField?
+    private var stop: GlideStopView?
+    var onStop: (() -> Void)?
+
+    private func build() {
+        if panel != nil { return }
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin = NSPoint(x: screen.midX - width / 2, y: screen.maxY - height - 8)
+        let p = NSPanel(
+            contentRect: NSRect(origin: origin, size: NSSize(width: width, height: height)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = .floating
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        root.wantsLayer = true
+
+        // The pill: material, a hairline edge and a soft shadow.
+        let pillFrame = NSRect(x: (width - pillWidth) / 2, y: 6, width: pillWidth, height: pillHeight)
+        let effect = NSVisualEffectView(frame: pillFrame)
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = pillHeight / 2
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor.separatorColor.cgColor
+        root.addSubview(effect)
+
+        let dotView = GlidePassthroughView(frame: NSRect(x: 16, y: (pillHeight - 8) / 2, width: 8, height: 8))
+        dotView.wantsLayer = true
+        dotView.layer?.cornerRadius = 4
+        dotView.layer?.backgroundColor = GlideTheme.dot.cgColor
+        effect.addSubview(dotView)
+
+        let label = NSTextField(labelWithString: "")
+        label.frame = NSRect(x: 32, y: (pillHeight - 18) / 2, width: pillWidth - 32 - 46, height: 18)
+        label.font = GlideTheme.font(size: 14)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        effect.addSubview(label)
+
+        let stopView = GlideStopView(frame: NSRect(x: pillWidth - 38, y: (pillHeight - 32) / 2, width: 32, height: 32))
+        stopView.setAccessibilityElement(true)
+        stopView.setAccessibilityRole(.button)
+        stopView.setAccessibilityLabel("Stop")
+        stopView.onClick = { [weak self] in self?.onStop?() }
+        effect.addSubview(stopView)
+
+        // The mark: Vouy's own app icon, floating clear above the pill.
+        let markSize: CGFloat = 44
+        let mark = NSImageView(frame: NSRect(x: (width - markSize) / 2, y: 6 + pillHeight + 6, width: markSize, height: markSize))
+        mark.image = NSApp.applicationIconImage
+        mark.imageScaling = .scaleProportionallyUpOrDown
+        mark.wantsLayer = true
+        mark.layer?.shadowColor = NSColor.black.cgColor
+        mark.layer?.shadowOpacity = 0.25
+        mark.layer?.shadowRadius = 6
+        mark.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        root.addSubview(mark)
+
+        p.contentView = root
+        panel = p
+        markView = mark
+        dot = dotView
+        text = label
+        stop = stopView
+    }
+
+    /// A gentle float while working; still with reduced motion.
+    private func animateMark(_ on: Bool) {
+        guard let layer = markView?.layer else { return }
+        if on && !reduceMotion {
+            if layer.animation(forKey: "float") == nil {
+                let float = CABasicAnimation(keyPath: "transform.translation.y")
+                float.fromValue = -1.5
+                float.toValue = 1.5
+                float.duration = 1.2
+                float.autoreverses = true
+                float.repeatCount = .infinity
+                float.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(float, forKey: "float")
+            }
+        } else {
+            layer.removeAnimation(forKey: "float")
+        }
+    }
+
+    /// Call on the main thread.
+    func update(visible: Bool, label: String, ghost: Bool, waiting: Bool) {
+        guard visible else {
+            animateMark(false)
+            panel?.orderOut(nil)
+            return
+        }
+        build()
+        text?.stringValue = label
+        text?.textColor = waiting ? GlideTheme.warn : NSColor.labelColor
+        if let layer = dot?.layer {
+            if ghost {
+                layer.backgroundColor = NSColor.clear.cgColor
+                layer.borderWidth = 1
+                layer.borderColor = NSColor.secondaryLabelColor.cgColor
+            } else {
+                layer.backgroundColor = GlideTheme.dot.cgColor
+                layer.borderWidth = 0
+            }
+        }
+        animateMark(!waiting)
+        panel?.orderFrontRegardless()
+    }
+}
+
 /// The compact Glide pill: space dot and label (click toggles Live and
 /// Ghost), status or input in the middle, then Continue (when a step needs
 /// confirmation), voice, more and stop.
@@ -419,7 +630,7 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         let flags = max(lastFlags, 0)
         let ghost = flags & 32 != 0
         let busy = flags & 2 != 0 || activityOn
-        layer.backgroundColor = (ghost ? NSColor.secondaryLabelColor : NSColor.controlAccentColor).cgColor
+        layer.backgroundColor = (ghost ? NSColor.secondaryLabelColor : GlideTheme.dot).cgColor
         if busy && !reduceMotion {
             if layer.animation(forKey: "pulse") == nil {
                 let pulse = CABasicAnimation(keyPath: "opacity")
@@ -604,6 +815,7 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         menuButton = control("ellipsis", "More", #selector(showMenu))
         stopBtn = control("xmark", "Close", #selector(onCloseOrStop))
 
+        GlideCapsule.shared.onStop = { [weak self] in self?.pushEvent(["type": "stop"]) }
         p.contentView = container
         panel = p
         spaceView = space
@@ -649,6 +861,7 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         lock.unlock()
         DispatchQueue.main.async {
             self.endActivity()
+            GlideCapsule.shared.update(visible: false, label: "", ghost: false, waiting: false)
             self.panel?.orderOut(nil)
             GlideAnnotationOverlay.shared.clear()
             if let m = self.globalEscMonitor {
@@ -663,6 +876,7 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
               let info = try? JSONSerialization.jsonObject(with: data) as? [String:Any] else { return }
         models = info["models"] as? [String] ?? []
         labels = info["labels"] as? [String:String] ?? [:]
+        GlideTheme.apply(info)
         selectedModel = selected
         dictating = false
         inputField?.isEditable = true
@@ -697,6 +911,10 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
             }
             self.inputField?.toolTip = status.isEmpty ? nil : status
             self.lastTranscript = transcript
+            // The capsule shows the task (the status up to its first " · ").
+            let head = status.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces) ?? ""
+            let task = confirming ? self.label("Waiting for you") : (head.isEmpty ? self.label("Working") : head)
+            GlideCapsule.shared.update(visible: busy || confirming, label: task, ghost: ghost, waiting: confirming)
             guard self.lastFlags != flags else { return }
             let confirmChanged = self.lastFlags < 0 || ((self.lastFlags & 64) != 0) != confirming
             self.lastFlags = flags

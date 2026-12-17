@@ -42,6 +42,7 @@ struct TunnelState {
 struct ServerState {
     stop: Option<Arc<AtomicBool>>,
     running: bool,
+    addr: Option<std::net::SocketAddr>,
 }
 
 pub struct RateLimiter {
@@ -103,7 +104,7 @@ fn global_rate_limiter() -> Arc<RateLimiter> {
 }
 
 fn server_state() -> &'static Mutex<ServerState> {
-    SERVER_STATE.get_or_init(|| Mutex::new(ServerState { stop: None, running: false }))
+    SERVER_STATE.get_or_init(|| Mutex::new(ServerState { stop: None, running: false, addr: None }))
 }
 
 fn tunnel_state() -> &'static (Mutex<TunnelState>, Condvar) {
@@ -451,11 +452,14 @@ pub fn has_password() -> bool {
     doc["password_salt"].as_str().is_some_and(|s| !s.is_empty()) && doc["password_hash"].as_str().is_some_and(|s| !s.is_empty())
 }
 
-pub fn generate_passkey_token() -> String {
-    let raw: [u8; 32] = random_bytes().unwrap_or([0u8; 32]);
+/// Makes and stores a new pairing token. Fails when the system has no
+/// randomness or the token cannot be saved; it never falls back to a fixed
+/// value.
+pub fn try_generate_passkey_token() -> Result<String, String> {
+    let raw: [u8; 32] = random_bytes()?;
     let token = URL_SAFE_NO_PAD.encode(raw);
     let digest = URL_SAFE_NO_PAD.encode(sha256_bytes(token.as_bytes()));
-    let _ = update_remote_json(|doc| {
+    update_remote_json(|doc| {
         if !doc["passkey_hashes"].is_array() {
             doc["passkey_hashes"] = json!([]);
         }
@@ -464,8 +468,15 @@ pub fn generate_passkey_token() -> String {
         }
         let _ = ensure_session_secret(doc)?;
         Ok(())
-    });
-    token
+    })?;
+    Ok(token)
+}
+
+/// `try_generate_passkey_token` for callers that cannot show an error yet.
+/// On failure it returns an empty string, which pairs nothing: an empty
+/// bearer token is always refused. Prefer `try_generate_passkey_token`.
+pub fn generate_passkey_token() -> String {
+    try_generate_passkey_token().unwrap_or_default()
 }
 
 pub fn verify_bearer(token: &str) -> bool {
@@ -836,6 +847,7 @@ fn status_reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
@@ -945,6 +957,12 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
             Ok(token) => write_http_response(&mut stream, 200, origin, Some(&json!({"token": token, "expires_in": SESSION_TTL_SECS}))),
             Err(e) => write_http_response(&mut stream, 500, origin, Some(&json!({"ok": false, "error": e}))),
         }
+        return;
+    }
+
+    if req.method == "POST" && (req.path == "/api/glide" || req.path == "/api/glide/halt") {
+        let (status, body) = handle_glide(&req, &peer_ip);
+        write_http_response(&mut stream, status, origin, Some(&body));
         return;
     }
 
@@ -1084,11 +1102,277 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
     write_http_response(&mut stream, 404, origin, Some(&json!({"ok": false, "error": "Not found"})));
 }
 
+// ---------------------------------------------------------------- Glide on a paired host
+//
+// POST /api/glide runs one Glide engine request (docs/glide-engine.md) on this
+// computer for a paired device and returns the engine's reply unchanged.
+// POST /api/glide/halt is the emergency stop. Both need the same bearer token
+// as the other /api routes.
+
+/// Engine ops a paired device may send. `config` and `overlay` change this
+/// computer's own Glide settings, and the older ops (`click`, `type`,
+/// `open_app`, ...) bypass the engine's stop, so none of them travel.
+pub const REMOTE_GLIDE_OPS: [&str; 12] =
+    ["probe", "snapshot", "find", "act", "do", "input", "batch", "classify", "settle", "takeover", "halt", "resume"];
+/// Largest Glide request body. A 32-step batch with text fits easily.
+pub const GLIDE_MAX_BODY: usize = 256 * 1024;
+/// Engine calls one peer may make per window, halt not counted.
+const GLIDE_RATE_MAX: usize = 300;
+const GLIDE_RATE_WINDOW: Duration = Duration::from_secs(10);
+/// One device at a time drives Glide here: element ids belong to the last
+/// snapshot, so two devices taking turns would see each other's ids go stale.
+/// The lease lapses after this long without a call.
+const GLIDE_LEASE: Duration = Duration::from_secs(60);
+
+/// Set by `vouy-app remote-serve --glide` for this process only.
+static GLIDE_FLAG: AtomicBool = AtomicBool::new(false);
+/// Unix ms of the last remote Glide call, for the host's "in use" notice.
+static GLIDE_REMOTE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The stop a paired device made: `glide_native::stops()` right after its
+/// halt, and the sha256 of that device's token. A remote resume lifts only
+/// this stop, and only for the same device. A stop made here, or by another
+/// device, is never relabelled as this one, so it still blocks a remote resume.
+static LAST_REMOTE_STOP: Mutex<Option<(u64, [u8; 32])>> = Mutex::new(None);
+/// Serializes remote halts and resumes, so the before and after reads of a
+/// halt are not mixed with another device's.
+static REMOTE_FLIP: Mutex<()> = Mutex::new(());
+/// How long a remote resume waits for the engine call in flight here.
+const REMOTE_RESUME_WAIT: Duration = Duration::from_secs(4);
+static GLIDE_LEASE_STATE: Mutex<Option<([u8; 32], Instant)>> = Mutex::new(None);
+static GLIDE_CALLS: OnceLock<Mutex<HashMap<String, std::collections::VecDeque<Instant>>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_REMOTE_GLIDE: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Turns on Glide from paired devices for this process (the `--glide` flag).
+pub fn set_glide_flag(on: bool) {
+    GLIDE_FLAG.store(on, Ordering::SeqCst);
+}
+
+/// True when paired devices may use Glide here: the `--glide` flag or the
+/// `remote_glide` setting. Computer use must also be on.
+pub fn glide_remote_enabled() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = *TEST_REMOTE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) {
+            return v;
+        }
+    }
+    GLIDE_FLAG.load(Ordering::SeqCst) || crate::db::pref("remote_glide").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Saves the `remote_glide` setting.
+pub fn set_glide_remote_enabled(on: bool) {
+    #[cfg(test)]
+    {
+        *TEST_REMOTE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = crate::db::set_pref("remote_glide", json!(on));
+    }
+}
+
+/// True for 5 s after a paired device used Glide here, so the host app can
+/// show that someone else is acting and offer Stop.
+pub fn glide_remote_active() -> bool {
+    let at = GLIDE_REMOTE_AT.load(Ordering::SeqCst);
+    at != 0 && now_ms().saturating_sub(at) < 5_000
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// This computer's name for the probe reply.
+fn host_name() -> String {
+    let from_env = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_default();
+    let name = if from_env.trim().is_empty() { std::fs::read_to_string("/etc/hostname").unwrap_or_default() } else { from_env };
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+    if name.is_empty() { "host".into() } else { name }
+}
+
+fn glide_refusal(code: &str, error: &str) -> Value {
+    json!({"ok": false, "code": code, "error": error})
+}
+
+/// Counts one call for `peer`; false once the peer is over the limit.
+fn glide_rate_ok(peer: &str) -> bool {
+    let calls = GLIDE_CALLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = calls.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if map.len() >= 512 && !map.contains_key(peer) {
+        map.retain(|_, v| v.back().is_some_and(|t| now.saturating_duration_since(*t) < GLIDE_RATE_WINDOW));
+    }
+    let times = map.entry(peer.to_string()).or_default();
+    while times.front().is_some_and(|t| now.saturating_duration_since(*t) >= GLIDE_RATE_WINDOW) {
+        times.pop_front();
+    }
+    if times.len() >= GLIDE_RATE_MAX {
+        return false;
+    }
+    times.push_back(now);
+    true
+}
+
+/// Takes or renews the lease for the device holding `token`; false while
+/// another device holds it.
+fn glide_lease(token: &str) -> bool {
+    let key = sha256_bytes(token.as_bytes());
+    let mut lease = GLIDE_LEASE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((holder, at)) = lease.as_ref()
+        && !ct_eq(holder, &key)
+        && now.saturating_duration_since(*at) < GLIDE_LEASE
+    {
+        return false;
+    }
+    *lease = Some((key, now));
+    true
+}
+
+/// Emergency stop from a paired device. Lock-free in the engine, so it works
+/// while another connection is inside a long `do` or `batch`.
+///
+/// The stop is recorded as this device's only when no other stop was in
+/// effect: Glide was running, or the stop in effect was this device's own.
+/// Any stop that lands between the reads (someone at this computer pressing
+/// Stop) makes the count jump by more than one, so it is not recorded and a
+/// remote resume stays refused.
+fn remote_glide_halt(token: &str) -> Value {
+    let key = sha256_bytes(token.as_bytes());
+    let _flip = REMOTE_FLIP.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::glide_native::stops();
+    let was_halted = crate::glide_native::is_halted();
+    let confirmed = crate::glide_native::halt();
+    let after = crate::glide_native::stops();
+    let mut last = LAST_REMOTE_STOP.lock().unwrap_or_else(|e| e.into_inner());
+    let own_stop = last.as_ref().is_some_and(|(n, k)| *n == before && ct_eq(k, &key));
+    if after == before.wrapping_add(1) && (!was_halted || own_stop) {
+        *last = Some((after, key));
+    }
+    json!({"ok": true, "halted": true, "confirmed": confirmed})
+}
+
+/// Lifts a stop that this paired device made. A stop made here, or by another
+/// device, wins. Waits at most `REMOTE_RESUME_WAIT` for the engine call in
+/// flight here, then answers `busy` so the device can try again.
+fn remote_glide_resume(token: &str) -> Value {
+    let key = sha256_bytes(token.as_bytes());
+    let stops = {
+        let _flip = REMOTE_FLIP.lock().unwrap_or_else(|e| e.into_inner());
+        let stops = crate::glide_native::stops();
+        if crate::glide_native::is_halted() {
+            let last = LAST_REMOTE_STOP.lock().unwrap_or_else(|e| e.into_inner());
+            let own = last.as_ref().is_some_and(|(n, k)| *n == stops && ct_eq(k, &key));
+            if !own {
+                return glide_refusal("halted", "Glide was stopped on this computer or from another device. Resume it on this computer.");
+            }
+        }
+        stops
+    };
+    // `resume_for` waits for the engine call in flight. It runs on its own
+    // thread so this reply is not held past the device's timeout; if it ends
+    // later it still lifts the stop only when no stop came after `stops`.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::glide_native::resume_for(stops));
+    });
+    match rx.recv_timeout(REMOTE_RESUME_WAIT) {
+        Ok(true) => json!({"ok": true, "halted": false}),
+        Ok(false) => glide_refusal("halted", "Glide was stopped again on this computer."),
+        Err(_) => glide_refusal("busy", "Glide is finishing a step on this computer. Try again."),
+    }
+}
+
+/// Status and reply for one /api/glide or /api/glide/halt request.
+///
+/// A bad token does not count toward the shared login lockout: behind a
+/// tunnel every peer is 127.0.0.1, so anyone could lock out every paired
+/// device. Tokens are 256-bit, so guessing is not the threat the lockout is
+/// for; `glide_rate_ok` still limits each peer's calls.
+fn handle_glide(req: &HttpRequest, peer_ip: &str) -> (u16, Value) {
+    let halt_path = req.path == "/api/glide/halt";
+    let token = bearer_token(&req.headers).unwrap_or_default();
+    // The stop is always allowed for a paired device, also when this peer is
+    // over a limit or Glide from paired devices is off.
+    let body: Option<Value> = if halt_path { None } else { serde_json::from_slice(&req.body).ok() };
+    let is_halt = halt_path || body.as_ref().is_some_and(|v| v["op"] == "halt");
+    if !verify_bearer(token) {
+        return (401, glide_refusal("unauthorized", "This device is not paired with this computer."));
+    }
+    if is_halt {
+        GLIDE_REMOTE_AT.store(now_ms(), Ordering::SeqCst);
+        return (200, remote_glide_halt(token));
+    }
+    if !glide_remote_enabled() {
+        return (403, glide_refusal("permission", "Glide from paired devices is off on this computer."));
+    }
+    if req.body.len() > GLIDE_MAX_BODY {
+        return (413, glide_refusal("bad_request", "The Glide request is too large."));
+    }
+    let Some(request) = body.filter(Value::is_object) else {
+        return (400, glide_refusal("bad_request", "Send one Glide request as a JSON object."));
+    };
+    let op = request["op"].as_str().unwrap_or_default().to_string();
+    if !REMOTE_GLIDE_OPS.contains(&op.as_str()) {
+        return (400, glide_refusal("bad_request", &format!("Glide does not run \"{op}\" for paired devices.")));
+    }
+    if !glide_rate_ok(peer_ip) {
+        return (429, glide_refusal("rate_limited", "Too many Glide calls. Slow down."));
+    }
+    // A probe reads no screen and acts on nothing, so it never takes the lease.
+    if op != "probe" && !glide_lease(token) {
+        return (409, glide_refusal("busy", "Another device is using Glide on this computer."));
+    }
+    GLIDE_REMOTE_AT.store(now_ms(), Ordering::SeqCst);
+    if op == "resume" {
+        return (200, remote_glide_resume(token));
+    }
+    match glide_engine_step(&request, token) {
+        Ok(mut reply) => {
+            if op == "probe"
+                && let Some(obj) = reply.as_object_mut()
+            {
+                obj.insert("host".into(), json!(host_name()));
+                obj.insert("os".into(), json!(std::env::consts::OS));
+            }
+            (200, reply)
+        }
+        Err(e) => (403, glide_refusal("permission", &e)),
+    }
+}
+
+/// The input lease owner for the device holding `token`: a short hash, never
+/// the token itself.
+fn remote_owner(token: &str) -> crate::glide_lease::Owner {
+    let key = sha256_bytes(token.as_bytes());
+    crate::glide_lease::Owner::Remote(key[..4].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The same entry the Glide panel uses on this computer, under this
+/// computer's input lease: the person here preempts the device, the device's
+/// element actions run as Ghost while someone else holds the Live lease, and
+/// its Live input waits, then gets `busy`. A probe reads nothing and skips it.
+fn glide_engine_step(request: &Value, token: &str) -> Result<Value, String> {
+    if request["op"] == "probe" {
+        return crate::computer::glide_step(request);
+    }
+    crate::computer::glide_step_as(&remote_owner(token), &crate::i18n::tr("Paired device"), request, None)
+}
+
 fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Arc<RateLimiter>) {
     let clients=Arc::new(());
-    let _ = listener.set_nonblocking(true);
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
+    // Blocking accept: a request is picked up at once, with no polling delay
+    // (Glide calls are latency bound). `wake_listener` ends the wait after
+    // `stop` is set.
+    let _ = listener.set_nonblocking(false);
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match accepted {
             Ok((mut stream, addr)) => {
                 if Arc::strong_count(&clients)>16 {
                     let _=stream.set_write_timeout(Some(Duration::from_millis(150)));
@@ -1097,7 +1381,7 @@ fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Ar
                 }
                 let permit=clients.clone();
                 let _=stream.set_write_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 let rl = rate_limiter.clone();
                 let ip = addr.ip().to_string();
                 let _=std::thread::Builder::new().name("vouy-client".into()).spawn(move || {
@@ -1105,14 +1389,21 @@ fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Ar
                     handle_client(stream,ip,rl);
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
+}
+
+/// Wakes a `serve_listener` waiting in accept, so it sees its stop flag.
+fn wake_listener(addr: std::net::SocketAddr) {
+    let target = if addr.ip().is_unspecified() {
+        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), addr.port())
+    } else {
+        addr
+    };
+    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(300));
 }
 
 pub fn serve(host: &str, port: u16) -> Result<(), String> {
@@ -1131,6 +1422,7 @@ pub fn start_local_background(port: u16) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     state.stop = Some(stop.clone());
     state.running = true;
+    state.addr = listener.local_addr().ok();
     let rl = global_rate_limiter();
     std::thread::spawn(move || {
         serve_listener(listener, stop, rl);
@@ -1145,6 +1437,9 @@ pub fn stop_local_background() {
     let mut state = server_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(stop) = state.stop.take() {
         stop.store(true, Ordering::Relaxed);
+        if let Some(addr) = state.addr.take() {
+            wake_listener(addr);
+        }
     }
     state.running = false;
 }
@@ -1173,6 +1468,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             *TEST_CONFIG_PATH.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(dir.join("remote.json"));
             *TEST_REMOTE_CONTROL.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(false);
+            *TEST_REMOTE_GLIDE.lock().unwrap() = Some(false);
+            *GLIDE_LEASE_STATE.lock().unwrap() = None;
             Self { dir }
         }
     }
@@ -1183,6 +1480,8 @@ mod tests {
             *TEST_REMOTE_CONTROL.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
             *TEST_TIDES_DIR.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
             *TEST_ENGINE_REPLY.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+            *TEST_REMOTE_GLIDE.lock().unwrap() = None;
+            *GLIDE_LEASE_STATE.lock().unwrap() = None;
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -1357,6 +1656,7 @@ mod tests {
         assert_eq!(rc_res["pong"], json!(true));
 
         stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
         let _ = handle.join();
     }
 
@@ -1420,6 +1720,272 @@ mod tests {
         assert_eq!(res["reply"], json!("brief ready"));
 
         stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
+        let _ = handle.join();
+    }
+
+    fn start_test_server() -> (std::net::SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let rl = Arc::new(RateLimiter::new());
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || serve_listener(listener, stop_bg, rl));
+        (addr, stop, handle)
+    }
+
+    fn glide_post(addr: std::net::SocketAddr, path: &str, token: Option<&str>, body: &str) -> (u16, Value) {
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (code, _, v) = http_request(addr, &req);
+        (code, v)
+    }
+
+    #[test]
+    fn glide_endpoint_auth_opt_in_and_allowlist() {
+        let _lock = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap();
+        let _latch = crate::glide_native::test_latch();
+        let _env = TestEnv::new("glide");
+        let token = generate_passkey_token();
+        let (addr, stop, handle) = start_test_server();
+
+        let (code, v) = glide_post(addr, "/api/glide", None, r#"{"op":"probe"}"#);
+        assert_eq!(code, 401);
+        assert_eq!(v["code"], "unauthorized");
+        let (code, _) = glide_post(addr, "/api/glide", Some("wrong"), r#"{"op":"probe"}"#);
+        assert_eq!(code, 401);
+
+        // Off by default: refused, but the stop still works.
+        let (code, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"probe"}"#);
+        assert_eq!(code, 403);
+        assert_eq!(v["code"], "permission");
+        let (code, v) = glide_post(addr, "/api/glide/halt", Some(&token), "");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["halted"], true);
+        assert!(crate::glide_native::is_halted());
+
+        set_glide_remote_enabled(true);
+        let (code, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"resume"}"#);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(!crate::glide_native::is_halted());
+
+        let (code, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"probe"}"#);
+        assert_eq!(code, 200, "{v}");
+        assert!(v["backend"].is_string(), "{v}");
+        assert_eq!(v["os"], std::env::consts::OS);
+        assert!(v["host"].is_string());
+        assert!(v["ms"].is_number());
+
+        let (code, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"classify","text":"Send","role":"button"}"#);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["destructive"], true, "{v}");
+        assert_eq!(v["kind"], "send");
+
+        for bad in [r#"{"op":"config","confirm_destructive":false}"#, r#"{"op":"click","x":1,"y":1}"#, r#"{"op":"applescript"}"#, r#"{"x":1}"#, r#"[{"op":"probe"}]"#, "not json"] {
+            let (code, v) = glide_post(addr, "/api/glide", Some(&token), bad);
+            assert_eq!(code, 400, "{bad} -> {v}");
+            assert_eq!(v["code"], "bad_request");
+        }
+        let big = format!(r#"{{"op":"find","text":"{}"}}"#, "a".repeat(GLIDE_MAX_BODY));
+        let (code, _) = glide_post(addr, "/api/glide", Some(&token), &big);
+        assert_eq!(code, 413);
+
+        // A second device waits for the lease; its stop is still accepted.
+        let other = generate_passkey_token();
+        let (code, v) = glide_post(addr, "/api/glide", Some(&other), r#"{"op":"snapshot","max_nodes":10}"#);
+        assert_eq!(code, 409, "{v}");
+        assert_eq!(v["code"], "busy");
+        // A probe never takes the lease, so other devices can show status.
+        let (code, _) = glide_post(addr, "/api/glide", Some(&other), r#"{"op":"probe"}"#);
+        assert_eq!(code, 200);
+        let (code, _) = glide_post(addr, "/api/glide", Some(&other), r#"{"op":"halt"}"#);
+        assert_eq!(code, 200);
+        assert!(glide_remote_active());
+
+        stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn remote_halt_blocks_until_remote_resume_and_host_stop_wins() {
+        let _lock = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap();
+        let _latch = crate::glide_native::test_latch();
+        let _env = TestEnv::new("glide-halt");
+        set_glide_remote_enabled(true);
+        let token = generate_passkey_token();
+        let (addr, stop, handle) = start_test_server();
+        let act = r#"{"op":"act","id":"e1","action":"press","ghost":true}"#;
+
+        let (code, _) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"halt"}"#);
+        assert_eq!(code, 200);
+        let (_, v) = glide_post(addr, "/api/glide", Some(&token), act);
+        assert_eq!(v["code"], "halted", "{v}");
+        assert_eq!(v["delivery"], "not_delivered");
+        let (_, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"resume"}"#);
+        assert_eq!(v["ok"], true, "{v}");
+        let (_, v) = glide_post(addr, "/api/glide", Some(&token), act);
+        assert_ne!(v["code"], "halted", "{v}");
+
+        // Someone at this computer stops Glide after the device did: the
+        // device cannot lift that stop.
+        glide_post(addr, "/api/glide/halt", Some(&token), "");
+        crate::glide_native::halt();
+        let (_, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"resume"}"#);
+        assert_eq!(v["code"], "halted", "{v}");
+        assert!(crate::glide_native::is_halted());
+
+        stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn a_device_halt_never_lifts_a_stop_made_here_or_by_another_device() {
+        let _lock = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap();
+        let _latch = crate::glide_native::test_latch();
+        let _env = TestEnv::new("glide-stop-owner");
+        set_glide_remote_enabled(true);
+        let token = generate_passkey_token();
+        let (addr, stop, handle) = start_test_server();
+
+        // The person here presses Stop first. The device's own halt after it
+        // does not make that stop the device's, so its resume is refused.
+        crate::glide_native::halt();
+        let (code, _) = glide_post(addr, "/api/glide/halt", Some(&token), "");
+        assert_eq!(code, 200);
+        let (_, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"resume"}"#);
+        assert_eq!(v["code"], "halted", "{v}");
+        assert!(crate::glide_native::is_halted());
+        // Halting again changes nothing.
+        glide_post(addr, "/api/glide", Some(&token), r#"{"op":"halt"}"#);
+        let (_, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"resume"}"#);
+        assert_eq!(v["code"], "halted", "{v}");
+        assert!(crate::glide_native::is_halted());
+
+        // Only the device that stopped Glide may lift its stop.
+        crate::glide_native::resume_for(crate::glide_native::stops());
+        let other = generate_passkey_token();
+        assert_eq!(remote_glide_halt(&token)["halted"], true);
+        assert_eq!(remote_glide_resume(&other)["code"], "halted");
+        assert!(crate::glide_native::is_halted());
+        // A second device's halt on top of the first is not recorded as its own.
+        assert_eq!(remote_glide_halt(&other)["halted"], true);
+        assert_eq!(remote_glide_resume(&other)["code"], "halted");
+        // The first device halting twice keeps its stop.
+        crate::glide_native::resume_for(crate::glide_native::stops());
+        remote_glide_halt(&token);
+        remote_glide_halt(&token);
+        assert_eq!(remote_glide_resume(&token)["ok"], true);
+        assert!(!crate::glide_native::is_halted());
+
+        stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn bad_tokens_do_not_lock_out_paired_devices() {
+        let _lock = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap();
+        let _latch = crate::glide_native::test_latch();
+        let _env = TestEnv::new("glide-lockout");
+        set_glide_remote_enabled(true);
+        let token = generate_passkey_token();
+        let (addr, stop, handle) = start_test_server();
+        // Behind a tunnel every peer is 127.0.0.1.
+        for i in 0..12 {
+            let (code, _) = glide_post(addr, "/api/glide", Some(&format!("junk-{i}")), r#"{"op":"snapshot"}"#);
+            assert_eq!(code, 401);
+        }
+        let (code, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"probe"}"#);
+        assert_eq!(code, 200, "{v}");
+        stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn remote_requests_take_the_host_input_lease() {
+        let _lock = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap();
+        let _latch = crate::glide_native::test_latch();
+        let _env = TestEnv::new("glide-lease");
+        set_glide_remote_enabled(true);
+        let token = try_generate_passkey_token().unwrap();
+        assert!(!token.is_empty() && verify_bearer(&token));
+        let (addr, stop, handle) = start_test_server();
+        let you = crate::glide_lease::Owner::User;
+        let leases = crate::glide_lease::global();
+        // The person here holds the Live lease: the device's keys wait, then
+        // get busy naming the person; nothing is typed.
+        drop(leases.begin(&you, "You", &json!({"op": "input", "kind": "key", "combo": "a"}), None, &|| false).unwrap());
+        let (code, v) = glide_post(addr, "/api/glide", Some(&token), r#"{"op":"input","kind":"key","combo":"ctrl+a"}"#);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["code"], "busy", "{v}");
+        assert_eq!(v["holder"], "You");
+        assert_eq!(v["delivery"], "not_delivered");
+        leases.release(&you);
+        // The device's owner is a hash of its token, never the token.
+        let owner = remote_owner(&token);
+        let crate::glide_lease::Owner::Remote(id) = &owner else { panic!("{owner:?}") };
+        assert_eq!(id.len(), 8);
+        assert!(!token.contains(id.as_str()));
+        stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn glide_space_client_round_trip_never_takes_the_local_path() {
+        use crate::glide_space::{self, GlideSpace};
+        let _lock = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap();
+        let _latch = crate::glide_native::test_latch();
+        let _env = TestEnv::new("glide-client");
+        set_glide_remote_enabled(true);
+        let token = generate_passkey_token();
+        let (addr, stop, handle) = start_test_server();
+        save_instance(RemoteInstance { id: "vm".into(), name: "Test VM".into(), url: format!("http://127.0.0.1:{}", addr.port()), token: token.clone(), active: false }).unwrap();
+        let space = glide_space::resolve("vm");
+        assert_eq!(space.name(), "Test VM");
+        assert_eq!(glide_space::resolve("Test VM"), space);
+        assert_eq!(glide_space::resolve("gone"), GlideSpace::Local);
+        assert_eq!(glide_space::spaces().len(), 2);
+
+        let before = glide_space::local_calls();
+        let probe = glide_space::call(&space, &serde_json::json!({"op": "probe"})).unwrap();
+        assert!(probe["backend"].is_string(), "{probe}");
+        assert!(probe["host_ms"].is_number() && probe["ms"].is_number(), "{probe}");
+        let classify = glide_space::call(&space, &serde_json::json!({"op": "classify", "text": "Delete", "role": "button"})).unwrap();
+        assert_eq!(classify["kind"], "delete", "{classify}");
+
+        assert!(glide_space::halt(&space));
+        let reply = glide_space::call(&space, &serde_json::json!({"op": "act", "id": "e1", "action": "press", "ghost": true})).unwrap();
+        assert_eq!(reply["code"], "halted", "{reply}");
+        assert!(glide_space::resume_for(&space, crate::glide_native::stops()).is_ok());
+        assert_eq!(glide_space::local_calls(), before);
+
+        let bad = GlideSpace::Host { id: "vm".into(), name: "Test VM".into(), url: format!("http://127.0.0.1:{}", addr.port()), token: "wrong".into() };
+        let reply = glide_space::call(&bad, &serde_json::json!({"op": "probe"})).unwrap();
+        assert_eq!(reply["code"], "permission", "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("Pair it again"));
+
+        // Status for the place menu.
+        use crate::glide_space::HostStatus;
+        let st = glide_space::host_status(&space);
+        assert!(matches!(st, HostStatus::Ready | HostStatus::NoScreen(_)), "{st:?}");
+        assert_eq!(glide_space::host_status_cached(&space), Some(st));
+        let bad2 = GlideSpace::Host { id: "bad".into(), name: "Bad".into(), url: format!("http://127.0.0.1:{}", addr.port()), token: "wrong".into() };
+        assert_eq!(glide_space::host_status(&bad2), HostStatus::NotPaired);
+        set_glide_remote_enabled(false);
+        assert_eq!(glide_space::host_status(&space), HostStatus::GlideOff);
+        let gone = GlideSpace::Host { id: "gone".into(), name: "Gone".into(), url: "http://127.0.0.1:9".into(), token: "t".into() };
+        assert!(matches!(glide_space::host_status(&gone), HostStatus::Offline(_)));
+
+        stop.store(true, Ordering::Relaxed);
+        wake_listener(addr);
         let _ = handle.join();
     }
 }

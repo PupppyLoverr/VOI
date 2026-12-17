@@ -79,7 +79,8 @@ pub fn memory() -> String {
     let rows = crate::memory::list_all();
     if !rows.is_empty() {
         let mut out = String::new();
-        for r in rows.into_iter().filter(|r| r.enabled).take(30) {
+        // Glide shortcuts are kept in memory too; they never reach the greeting.
+        for r in rows.into_iter().filter(|r| r.enabled && !crate::memory::is_hidden(r)).take(30) {
             out.push_str("- ");
             out.push_str(&r.content);
             out.push('\n');

@@ -891,6 +891,26 @@ pub fn set_glide_vision(v: &str) {
     let _ = crate::db::set_pref("glide_vision", json!(v));
 }
 
+/// Whether Glide reads Chromium browser pages through the DevTools protocol:
+/// "auto" (the default) or "off" (the engine's `config` `"web"`).
+pub fn glide_web() -> &'static str {
+    match crate::db::pref("glide_web").as_ref().and_then(|v| v.as_str()) {
+        Some("off") => "off",
+        _ => "auto",
+    }
+}
+
+pub fn set_glide_web(v: &str) {
+    let v = if v == "off" { "off" } else { "auto" };
+    let _ = crate::db::set_pref("glide_web", json!(v));
+}
+
+/// The browser profile folder Glide's own browser uses (`web_open`), sent to
+/// the engine as `web_profiles`. Chromium creates it on first use.
+pub fn glide_browser_profile() -> PathBuf {
+    dir().join("glide").join("browser")
+}
+
 /// Ghost mode acts on elements only and never moves the pointer. Off means
 /// Live mode (synthetic input), the default.
 pub fn glide_ghost_mode() -> bool {
@@ -899,6 +919,16 @@ pub fn glide_ghost_mode() -> bool {
 
 pub fn set_glide_ghost_mode(v: bool) {
     let _ = crate::db::set_pref("glide_ghost", json!(v));
+}
+
+/// "Switch to Ghost when I'm busy": after two takeovers within 20 s in Live
+/// mode, Glide switches to Ghost by itself instead of asking. Off by default.
+pub fn glide_auto_ghost() -> bool {
+    crate::db::pref("glide_auto_ghost").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn set_glide_auto_ghost(v: bool) {
+    let _ = crate::db::set_pref("glide_auto_ghost", json!(v));
 }
 
 pub fn trivial_fast_path_enabled() -> bool {
@@ -997,4 +1027,43 @@ mod imessage_tests {
         assert!(!super::valid_handle("12"));
         assert!(!super::valid_handle("a b@c.com"));
     }
+}
+
+// On-device voice (voice_local): which engine Glide and dictation use.
+// "auto" picks on-device voice on Linux and Windows once it is installed;
+// "local" and "system" force one side. macOS keeps Apple's speech under auto.
+pub fn voice_engine() -> String {
+    crate::db::pref("voice_engine").and_then(|v| v.as_str().map(str::to_string)).filter(|v| matches!(v.as_str(), "auto" | "local" | "system")).unwrap_or_else(|| "auto".into())
+}
+
+pub fn set_voice_engine(v: &str) {
+    let _ = crate::db::set_pref("voice_engine", json!(v));
+}
+
+/// Speaker id for Glide's own on-device voice (the model clamps it).
+pub fn voice_local_speaker() -> i32 {
+    crate::db::pref("voice_local_speaker").and_then(|v| v.as_i64()).map(|v| v.clamp(0, 9999) as i32).unwrap_or(0)
+}
+
+pub fn set_voice_local_speaker(v: i32) {
+    let _ = crate::db::set_pref("voice_local_speaker", json!(v.clamp(0, 9999)));
+}
+
+/// On-device voice model: "piper" (default, fast) or "kokoro".
+pub fn voice_local_tts() -> String {
+    crate::db::pref("voice_local_tts").and_then(|v| v.as_str().map(str::to_string)).filter(|v| v == "kokoro").unwrap_or_else(|| "piper".into())
+}
+
+pub fn set_voice_local_tts(v: &str) {
+    let _ = crate::db::set_pref("voice_local_tts", json!(if v == "kokoro" { "kokoro" } else { "piper" }));
+}
+
+// Glide space (glide_space.rs): the paired host new Glide runs act on, by its
+// id under Settings > Remote instances. None means this computer.
+pub fn glide_space() -> Option<String> {
+    crate::db::pref("glide_space").and_then(|v| v.as_str().map(str::to_string)).filter(|v| !v.trim().is_empty())
+}
+
+pub fn set_glide_space(id: Option<&str>) {
+    let _ = crate::db::set_pref("glide_space", id.map(|s| json!(s)).unwrap_or(Value::Null));
 }

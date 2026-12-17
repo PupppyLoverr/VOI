@@ -11,6 +11,10 @@ mod companion;
 mod pip;
 mod computer;
 mod glide_native;
+mod glide_macro;
+mod glide_lease;
+mod glide_space;
+mod glide_ui;
 mod copilot;
 mod crash;
 mod folios;
@@ -63,6 +67,7 @@ mod view_right;
 mod view_settings;
 mod view_sidebar;
 mod view_tides;
+mod voice_local;
 
 use gpui::{App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 use gpui_platform::application;
@@ -183,6 +188,7 @@ fn main() {
             let mut host = "127.0.0.1".to_string();
             let mut port = remote_server::server_port();
             let mut tunnel: Option<String> = None;
+            let mut pair = false;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
@@ -200,9 +206,28 @@ fn main() {
                         tunnel = Some(args[i + 1].clone());
                         i += 2;
                     }
+                    "--glide" => {
+                        remote_server::set_glide_flag(true);
+                        i += 1;
+                    }
+                    "--pair" => {
+                        pair = true;
+                        i += 1;
+                    }
                     _ => i += 1,
                 }
             }
+            if pair {
+                match remote_server::try_generate_passkey_token() {
+                    Ok(token) => println!("Pairing token: {token}"),
+                    Err(e) => {
+                        eprintln!("Could not make a pairing token: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                println!("Add this computer on the other device under Settings > Remote instances. The token is shown once.");
+            }
+            println!("Starting Vouy host on http://{host}:{port}{}", if remote_server::glide_remote_enabled() { " (Glide for paired devices is on)" } else { "" });
             if let Some(t) = tunnel.as_deref() {
                 match remote_server::start_tunnel(t, port) {
                     Ok(url) => println!("Tunnel ({t}): {url}"),
@@ -238,6 +263,7 @@ fn main() {
         let system_dark = !matches!(cx.window_appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight);
         cx.set_global(theme::Theme::resolve(&theme::Theme::pref(), system_dark));
         ui::text_input::bind_keys(cx);
+        glide_ui::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new(key!("q"), Quit, None),
             KeyBinding::new(key!("n"), NewThread, None),
@@ -281,7 +307,8 @@ fn main() {
         ]);
         open_main(cx);
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() && !cfg!(target_os = "macos") {
+            // The Glide capsule alone does not keep the app open.
+            if !cfg!(target_os = "macos") && cx.windows().iter().all(|w| w.downcast::<glide_ui::GlideCapsule>().is_some()) {
                 cx.quit();
             }
         })

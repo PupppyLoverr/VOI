@@ -665,13 +665,23 @@ mod imp {
     pub fn send_key(_id: i64, _key: &str, _text: &str) {}
     pub fn screen_capture_allowed() -> bool { false }
     pub fn request_screen_capture() -> bool { false }
+    #[cfg(not(windows))]
     pub fn voice_start() -> bool { false }
+    #[cfg(not(windows))]
     pub fn voice_start_in(_: &str) -> bool { false }
+    #[cfg(not(windows))]
     pub fn voice_stop() {}
+    #[cfg(not(windows))]
     pub fn voice_clear_transcript() {}
+    #[cfg(not(windows))]
     pub fn voice_speak(_text: &str) {}
+    #[cfg(not(windows))]
     pub fn voice_stop_speaking() {}
+    #[cfg(not(windows))]
     pub fn voice_state() -> VoiceState { VoiceState::default() }
+    // Windows: on-device Vouy voice (voice_local) serves the voice calls.
+    #[cfg(windows)]
+    pub use crate::voice_local::bridge::{voice_clear_transcript, voice_speak, voice_start, voice_start_in, voice_state, voice_stop, voice_stop_speaking};
     pub fn glide_hud_show(_models_json: &str, _selected: &str) {}
     pub fn glide_hud_hide() {}
     pub fn glide_hud_is_open() -> bool { false }

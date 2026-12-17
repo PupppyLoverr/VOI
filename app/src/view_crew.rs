@@ -52,6 +52,12 @@ pub struct CrewState {
     pub edit_role: Entity<TextInput>,
     pub edit_persona: Entity<TextInput>,
     pub edit_tag: Entity<TextInput>,
+    /// Desktop section: the app a teammate keeps to.
+    pub edit_glide_app: Entity<TextInput>,
+    /// Paired host names for the place row, read when the inspector opens.
+    pub glide_hosts: Vec<String>,
+    /// On-device voice is installed (read when the inspector opens).
+    pub voice_ready: bool,
 }
 
 impl CrewState {
@@ -65,6 +71,7 @@ impl CrewState {
         let edit_role = cx.new(|cx| TextInput::new("Role", cx).translated());
         let edit_persona = cx.new(|cx| TextInput::new("Personality & instructions", cx).translated());
         let edit_tag = cx.new(|cx| TextInput::new("Add tag...", cx).translated());
+        let edit_glide_app = cx.new(|cx| TextInput::new("Any app", cx).translated());
         let mut subs = vec![
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Submit(_) => this.send_crew_message(cx),
@@ -76,6 +83,10 @@ impl CrewState {
             }),
             cx.subscribe(&edit_tag, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Submit(_) => this.add_crew_tag(cx),
+                _ => cx.notify(),
+            }),
+            cx.subscribe(&edit_glide_app, |this, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit(_) => this.save_crew_glide_app(cx),
                 _ => cx.notify(),
             }),
         ];
@@ -110,6 +121,9 @@ impl CrewState {
                 edit_role,
                 edit_persona,
                 edit_tag,
+                edit_glide_app,
+                glide_hosts: vec![],
+                voice_ready: false,
             },
             subs,
         )
@@ -234,6 +248,61 @@ impl VouyApp {
         self.crew.edit_role.update(cx, |i, cx| i.set_text(bot.role, cx));
         self.crew.edit_persona.update(cx, |i, cx| i.set_text(bot.personality, cx));
         self.crew.edit_tag.update(cx, |i, cx| i.clear(cx));
+        let app = crew::glide_settings(&bot.id).app;
+        self.crew.edit_glide_app.update(cx, |i, cx| i.set_text(app, cx));
+        self.crew.glide_hosts = crate::glide_space::spaces().iter().filter(|s| !s.is_local()).map(|s| s.name()).collect();
+        self.crew.voice_ready = crate::voice_local::installed();
+    }
+
+    /// Changes the selected teammate's Glide settings and saves them.
+    fn update_crew_glide(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut crew::CrewGlide)) {
+        let Some(id) = self.crew.selected.clone() else { return };
+        let mut glide = crew::glide_settings(&id);
+        f(&mut glide);
+        if let Err(e) = crew::set_glide_settings(&id, &glide) {
+            eprintln!("crew: could not save Desktop settings: {e}");
+        }
+        cx.notify();
+    }
+
+    pub fn set_crew_glide_mode(&mut self, mode: crew::CrewGlideMode, cx: &mut Context<Self>) {
+        self.update_crew_glide(cx, |g| g.mode = mode);
+    }
+
+    /// Empty for this computer, else a paired host's name.
+    pub fn set_crew_glide_space(&mut self, space: String, cx: &mut Context<Self>) {
+        self.update_crew_glide(cx, |g| g.space = space);
+    }
+
+    pub fn save_crew_glide_app(&mut self, cx: &mut Context<Self>) {
+        let app = self.crew.edit_glide_app.read(cx).text().trim().to_string();
+        self.update_crew_glide(cx, |g| g.app = app);
+    }
+
+    pub fn toggle_crew_speak(&mut self, cx: &mut Context<Self>) {
+        self.update_crew_glide(cx, |g| g.speak = !g.speak);
+    }
+
+    /// Previous (-1) or next (+1) on-device voice, skipping Glide's own.
+    pub fn step_crew_voice(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else { return };
+        let own = crate::config::voice_local_speaker();
+        let count = crate::voice_local::speaker_count();
+        let current = bot.voice_id(&bot.glide(), own, count);
+        let next = crew::next_voice(current, delta, own, count);
+        self.update_crew_glide(cx, |g| g.voice = Some(next));
+    }
+
+    /// Says a short line in the selected teammate's voice.
+    pub fn test_crew_voice(&mut self, cx: &mut Context<Self>) {
+        let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else { return };
+        if !crate::voice_local::installed() {
+            return;
+        }
+        let glide = bot.glide();
+        let sid = bot.voice_id(&glide, crate::config::voice_local_speaker(), crate::voice_local::speaker_count());
+        crate::voice_local::speak_as(&crate::tf!("Hi, I am {name}.", name = bot.name), sid);
+        cx.notify();
     }
 
     pub fn toggle_crew_inspector(&mut self, cx: &mut Context<Self>) {
@@ -485,6 +554,11 @@ impl VouyApp {
                 });
                 let ok = res.is_ok();
                 let first = res.map(|r| r.text).unwrap_or_else(|e| e);
+                // On-device voice, in this teammate's own voice (never Glide's).
+                if ok && !cancel.load(Ordering::Relaxed) {
+                    let (_, spoken) = crate::ui::extract_status_updates(&first);
+                    crew::speak_reply(&bot, &bot.glide(), &spoken);
+                }
                 let mut mention_ids = crew::extract_mentions(&display_text, &all_bots);
                 mention_ids.retain(|id| *id != bot.id);
                 mention_ids.truncate(crew::max_concurrent_agents());
@@ -690,6 +764,104 @@ impl VouyApp {
             .into_any_element()
     }
 
+    /// The Desktop section of the mate profile: Glide mode, place, kept app
+    /// and voice.
+    fn render_crew_desktop(&self, active: &BotProfile, cx: &mut Context<Self>) -> AnyElement {
+        use crew::CrewGlideMode;
+        let t = *Theme::get(cx);
+        let glide = active.glide();
+        let small = |b: gpui::Stateful<gpui::Div>| b.h(px(26.)).px(px(11.)).text_size(px(12.));
+        let label = |s: String| div().text_size(px(11.)).text_color(t.faint).child(s);
+        let hint = match glide.mode {
+            CrewGlideMode::Off => tr("This mate does not use the desktop."),
+            CrewGlideMode::Ghost => tr("Acts on app elements beside you. It never moves your pointer or presses keys."),
+            CrewGlideMode::Live => tr("May use the keyboard and pointer when no one else is. You always come first."),
+        };
+        let modes = [(CrewGlideMode::Off, tr("Off")), (CrewGlideMode::Ghost, tr("Ghost")), (CrewGlideMode::Live, tr("Live"))];
+        let mut places: Vec<(String, String)> = vec![(String::new(), tr("Local"))];
+        places.extend(self.crew.glide_hosts.iter().map(|h| (h.clone(), h.clone())));
+        // A saved host that is no longer paired still shows, so it can be changed.
+        if !glide.space.is_empty() && !places.iter().any(|(k, _)| *k == glide.space) {
+            places.push((glide.space.clone(), crate::tf!("{host} (not paired)", host = glide.space)));
+        }
+        let voice_name = {
+            let own = crate::config::voice_local_speaker();
+            let count = crate::voice_local::speaker_count();
+            crate::voice_local::speaker_name(active.voice_id(&glide, own, count))
+        };
+        let on = glide.mode != CrewGlideMode::Off;
+
+        div()
+            .id("cr-desktop")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Desktop")))
+                    .when_some(glide.place_label(), |d, place| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.))
+                                .text_color(t.muted)
+                                .child(div().size(px(6.)).rounded_full().bg(if glide.mode == CrewGlideMode::Live { t.accent } else { t.faint }))
+                                .child(place),
+                        )
+                    }),
+            )
+            .child(div().flex().gap(px(6.)).children(modes.into_iter().enumerate().map(|(i, (mode, name))| {
+                small(button(("cr-glide-mode", i), name, glide.mode == mode, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_crew_glide_mode(mode, cx)))
+            })))
+            .child(div().text_size(px(11.5)).text_color(t.muted).child(hint))
+            .when(on, |d| {
+                d.child(label(tr("Place")))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(places.into_iter().enumerate().map(|(i, (key, name))| {
+                        let picked = glide.space == key;
+                        small(button(("cr-glide-place", i), name, picked, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_crew_glide_space(key.clone(), cx)))
+                    })))
+                    .child(label(tr("Keep to app")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().min_w_0().child(field(&self.crew.edit_glide_app, cx)))
+                            .child(small(button("cr-glide-app-save", tr("Save"), false, cx)).on_click(cx.listener(|this, _, _, cx| this.save_crew_glide_app(cx)))),
+                    )
+            })
+            .child(label(tr("Voice")))
+            .when(!self.crew.voice_ready, |d| {
+                d.child(div().text_size(px(11.5)).text_color(t.muted).child(tr("On-device voice is not installed. Add it in Settings, Voice.")))
+            })
+            .when(self.crew.voice_ready, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(small(button("cr-voice-speak", if glide.speak { tr("Speaks replies") } else { tr("Speak replies") }, glide.speak, cx)).on_click(cx.listener(|this, _, _, cx| this.toggle_crew_speak(cx))))
+                        .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.text).child(voice_name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(small(button("cr-voice-prev", tr("Previous"), false, cx)).on_click(cx.listener(|this, _, _, cx| this.step_crew_voice(-1, cx))))
+                        .child(small(button("cr-voice-next", tr("Next"), false, cx)).on_click(cx.listener(|this, _, _, cx| this.step_crew_voice(1, cx))))
+                        .child(small(button("cr-voice-test", tr("Test"), false, cx)).on_click(cx.listener(|this, _, _, cx| this.test_crew_voice(cx)))),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_crew_inspector(&self, active: &BotProfile, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let id_pin = active.id.clone();
@@ -847,6 +1019,7 @@ impl VouyApp {
                                             ),
                                     ),
                             )
+                            .child(self.render_crew_desktop(active, cx))
                             .child(
                                 div()
                                     .flex()
