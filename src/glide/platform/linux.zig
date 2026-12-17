@@ -476,6 +476,12 @@ pub fn userInputs() ?u64 {
     return x11.userInputs();
 }
 
+/// The open top-level windows, front first (X11 only; Wayland has no way to
+/// list other apps' windows, so it is `unsupported` there).
+pub fn listApps(a: std.mem.Allocator, out: *std.ArrayList(backend.AppWindow)) backend.Error!void {
+    return x11.listApps(a, out, std.c.getpid());
+}
+
 /// The front app's pid from X11 (the active window, else the window that
 /// takes keys), a few round trips, so the engine arms a settle wait without
 /// reading the tree. Null on Wayland, and when the front window is Vouy's

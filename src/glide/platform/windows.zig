@@ -628,6 +628,62 @@ fn frontWindow() ?w.HWND {
     return s.found;
 }
 
+/// The open app windows for the `apps` op, in z-order (EnumWindows order,
+/// topmost first), the foreground window marked `front`. Compile-checked
+/// only. Titles and process names are copied into `a`.
+pub fn listApps(a: std.mem.Allocator, out: *std.ArrayList(backend.AppWindow)) Error!void {
+    const Collect = struct {
+        a: std.mem.Allocator,
+        out: *std.ArrayList(backend.AppWindow),
+        self: u32,
+        fg: ?w.HWND,
+        failed: bool = false,
+
+        fn each(hwnd: w.HWND, lparam: isize) callconv(.winapi) w.BOOL {
+            const s: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            var pid: u32 = 0;
+            _ = w.api.GetWindowThreadProcessId(hwnd, &pid);
+            var wide: [256]u16 = undefined;
+            const n = w.api.GetWindowTextW(hwnd, &wide, wide.len);
+            const facts: tables.WindowFacts = .{
+                .pid = pid,
+                .visible = w.api.IsWindowVisible(hwnd) != 0,
+                .owned = w.api.GetWindow(hwnd, w.GW_OWNER) != null,
+                .tool = @as(u32, @bitCast(w.api.GetWindowLongW(hwnd, w.GWL_EXSTYLE))) & w.WS_EX_TOOLWINDOW != 0,
+                .cloaked = cloaked(hwnd),
+                .iconic = w.api.IsIconic(hwnd) != 0,
+                .titled = n > 0,
+            };
+            if (!tables.listed(facts, s.self)) return 1;
+            var title_buf: [768]u8 = undefined;
+            var exe_buf: [512]u8 = undefined;
+            const title = tables.utf16ToUtf8(&title_buf, wide[0..@intCast(n)]);
+            const exe = processName(pid, &exe_buf);
+            const entry: backend.AppWindow = .{
+                .app = s.a.dupe(u8, exe) catch {
+                    s.failed = true;
+                    return 0;
+                },
+                .title = s.a.dupe(u8, title) catch {
+                    s.failed = true;
+                    return 0;
+                },
+                .front = s.fg != null and hwnd == s.fg.?,
+                .minimized = facts.iconic,
+            };
+            s.out.append(s.a, entry) catch {
+                s.failed = true;
+                return 0;
+            };
+            return 1;
+        }
+    };
+    try sys();
+    var c: Collect = .{ .a = a, .out = out, .self = w.GetCurrentProcessId(), .fg = w.api.GetForegroundWindow() };
+    _ = w.api.EnumWindows(Collect.each, @bitCast(@intFromPtr(&c)));
+    if (c.failed) return error.OutOfMemory;
+}
+
 /// ValuePattern.CurrentValue as UTF-8, to check a `set_value`; null when the
 /// element has no ValuePattern.
 pub fn readValue(handle: usize, buf: []u8) ?[]const u8 {

@@ -984,10 +984,10 @@ end tell"#;
 }
 
 /// Ops the `computer_use` tool passes to the Glide engine.
-const ENGINE_TOOL_OPS: [&str; 5] = ["snapshot", "act", "find", "do", "input"];
+const ENGINE_TOOL_OPS: [&str; 6] = ["snapshot", "act", "find", "do", "input", "apps"];
 /// Ops `glide_step` sends to the engine unchanged (docs/glide-engine.md).
-const ENGINE_OPS: [&str; 13] =
-    ["probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config", "settle", "takeover", "overlay", "web_open"];
+const ENGINE_OPS: [&str; 14] =
+    ["probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config", "settle", "takeover", "overlay", "web_open", "apps"];
 /// Most steps one batch runs, matching the engine's plan check.
 const MAX_BATCH_STEPS: usize = 32;
 /// A `find` match is acted on alone only with at least this score and this
@@ -1009,9 +1009,9 @@ const INLINE_IMAGE_MAX_BYTES: u64 = 3 * 1024 * 1024;
 /// did, so long screen text is cut to fit instead.
 const MAX_REPLY_BYTES: usize = 60 * 1024;
 /// Actions whose replies carry text or images read from the screen.
-const SCREEN_READS: [&str; 11] = [
+const SCREEN_READS: [&str; 12] = [
     "snapshot", "find", "read_ui", "read_screen", "inspect_state", "state", "desktop_state", "screenshot",
-    "clipboard_get", "list_windows", "list_apps",
+    "clipboard_get", "list_windows", "list_apps", "apps",
 ];
 
 const SPARSE_HINT: &str = "Few named elements. Take a screenshot if you need to see the screen.";
@@ -1174,8 +1174,13 @@ fn run_legacy(action: &str, input: &Value) -> Value {
 fn run_native(action: &str, input: &Value) -> Option<Value> {
     match action {
         "snapshot" => Some(native_snapshot(input)),
-        "act" | "find" | "do" | "web_open" => Some(native_direct(action, input)),
+        "act" | "find" | "do" | "web_open" | "apps" => Some(native_direct(action, input)),
         "input" => Some(native_input(input)),
+        // Windows: the PowerShell daemon cannot find many apps by name.
+        #[cfg(target_os = "windows")]
+        "open_app" => native_open_app(input),
+        #[cfg(target_os = "windows")]
+        "open_url" => native_open_url(input),
         "read_ui" | "read_screen" => native_read_ui(action, input),
         "click_text" => native_click_text(input),
         "inspect_state" | "state" | "desktop_state" => Some(native_inspect_state(action, input)),
@@ -1268,6 +1273,81 @@ fn wants_ocr_retry(reply: &Value) -> bool {
 /// True when snapshot text already has OCR nodes (lines marked ` ocr`).
 pub fn has_ocr_nodes(text: &str) -> bool {
     text.lines().any(|l| l.trim_start().starts_with("[e") && (l.ends_with(" ocr") || l.contains(" ocr ")))
+}
+
+/// The longest app name `open_app` sends to the engine.
+const MAX_APP_NAME: usize = 200;
+
+/// `{"op":"do","text":"launch <app>"}` for an `open_app` name, or why the name
+/// is refused (empty, control characters, newline, too long).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn open_app_request(input: &Value) -> Result<(String, Value), String> {
+    let name = input["app"].as_str().or_else(|| input["name"].as_str()).unwrap_or("").trim();
+    if name.is_empty() {
+        return Err("Missing app name".into());
+    }
+    if name.chars().count() > MAX_APP_NAME || name.chars().any(char::is_control) {
+        return Err("Invalid app name".into());
+    }
+    Ok((name.to_owned(), json!({"op": "do", "text": format!("launch {name}")})))
+}
+
+/// `{"op":"do","text":"open <url>"}` for an http(s) URL.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn open_url_request(input: &Value) -> Result<(String, Value), String> {
+    let url = input["url"].as_str().unwrap_or("").trim();
+    let ok = (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() <= 2000
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    if !ok {
+        return Err("URL must start with http:// or https://".into());
+    }
+    Ok((url.to_owned(), json!({"op": "do", "text": format!("open {url}")})))
+}
+
+/// Sends an app or URL phrase to the engine. `None` when the engine is
+/// unavailable (the older path may try); otherwise the reply, where a
+/// `done:false` answer (no such app) is an error, not a hand-off.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn native_open(built: Result<(String, Value), String>, key: &str, what: &str) -> Option<Value> {
+    let (target, mut req) = match built {
+        Ok(b) => b,
+        Err(error) => return Some(json!({"ok": false, "code": "bad_request", "error": error})),
+    };
+    show_activity("do", &req);
+    add_settle(&mut req);
+    let reply = glide_native::call_or_fail(&req);
+    if falls_back(&reply, false) {
+        return None;
+    }
+    Some(open_reply(reply, &target, key, what))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn open_reply(mut reply: Value, target: &str, key: &str, what: &str) -> Value {
+    if glide_native::ok(&reply) && reply["done"] == false {
+        let detail = reply["detail"].as_str().unwrap_or("").to_owned();
+        let mut err = json!({"ok": false, "code": "not_found", "via": "engine", "error": format!("No {what} named \"{target}\" was found")});
+        if !detail.is_empty() {
+            err["detail"] = json!(detail);
+        }
+        return err;
+    }
+    if glide_native::ok(&reply) {
+        put(&mut reply, key, json!(target));
+        return with_via(reply, "engine");
+    }
+    reply
+}
+
+#[cfg(target_os = "windows")]
+fn native_open_app(input: &Value) -> Option<Value> {
+    native_open(open_app_request(input), "opened", "app")
+}
+
+#[cfg(target_os = "windows")]
+fn native_open_url(input: &Value) -> Option<Value> {
+    native_open(open_url_request(input), "opened", "URL")
 }
 
 fn native_direct(action: &str, input: &Value) -> Value {
@@ -3277,5 +3357,39 @@ mod tests {
         assert_eq!(overlay["ok"], true, "{overlay}");
         let ocr = g::call(&json!({"op": "snapshot", "ocr": "on", "max_nodes": 300})).unwrap();
         eprintln!("ocr snapshot: ok={} code={} ocr_nodes={}", ocr["ok"], ocr["code"], super::has_ocr_nodes(ocr["text"].as_str().unwrap_or("")));
+    }
+
+    #[test]
+    fn open_app_and_url_requests_are_validated() {
+        let (name, req) = super::open_app_request(&json!({"app": "  Calculator "})).unwrap();
+        assert_eq!(name, "Calculator");
+        assert_eq!(req, json!({"op": "do", "text": "launch Calculator"}));
+        for bad in [json!({}), json!({"app": "  "}), json!({"app": "a\nb"}), json!({"app": "a\u{7}b"}), json!({"app": "x".repeat(201)})] {
+            assert!(super::open_app_request(&bad).is_err(), "{bad}");
+        }
+        assert!(super::open_app_request(&json!({"app": "x".repeat(200)})).is_ok());
+        let (_, req) = super::open_url_request(&json!({"url": "https://example.com/a?b=1"})).unwrap();
+        assert_eq!(req["text"], "open https://example.com/a?b=1");
+        for bad in ["", "file:///etc/passwd", "javascript:alert(1)", "https://a b", "http://x\ny"] {
+            assert!(super::open_url_request(&json!({"url": bad})).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn open_reply_maps_engine_answers() {
+        let ok = super::open_reply(json!({"ok": true, "done": true}), "Calculator", "opened", "app");
+        assert_eq!((ok["ok"].clone(), ok["via"].clone(), ok["opened"].clone()), (json!(true), json!("engine"), json!("Calculator")));
+        let miss = super::open_reply(json!({"ok": true, "done": false, "reason": "needs_model", "detail": "no app named Zork"}), "Zork", "opened", "app");
+        assert_eq!(miss["ok"], false);
+        assert_eq!(miss["error"], "No app named \"Zork\" was found");
+        assert_eq!(miss["detail"], "no app named Zork");
+        let blocked = super::open_reply(json!({"ok": false, "code": "needs_confirmation"}), "x", "opened", "app");
+        assert_eq!(blocked["code"], "needs_confirmation");
+    }
+
+    #[test]
+    fn apps_op_is_an_engine_read() {
+        assert!(super::ENGINE_OPS.contains(&"apps") && super::ENGINE_TOOL_OPS.contains(&"apps") && super::SCREEN_READS.contains(&"apps"));
+        assert_eq!(super::engine_request("apps", &json!({"op": "apps", "x": 1})), json!({"op": "apps"}));
     }
 }

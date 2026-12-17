@@ -94,6 +94,15 @@
 //! // window's _NET_WM_PID), or null when unknown. Arming a settle wait and
 //! // aiming keys use it instead of a tree read.
 //! pub fn frontPid() ?i64;
+//!
+//! // The user's open top-level app windows for the `apps` op: front window
+//! // first, then z-order (top to bottom). Skip the engine's own windows,
+//! // tool windows and popups, windows DWM or the window manager hides, and
+//! // windows with no title. `app` is the process or app display name, kept
+//! // short; `title` is the window title. Strings are allocated from `a`
+//! // (the request's arena) and may be longer than the reply allows: the
+//! // engine cleans them, blanks a masked app's title and caps the list.
+//! pub fn listApps(a: std.mem.Allocator, out: *std.ArrayList(AppWindow)) Error!void;
 //! ```
 
 const std = @import("std");
@@ -122,6 +131,14 @@ pub const Action = enum {
     collapse,
     scroll_into_view,
     show_menu,
+};
+
+/// One entry of the `listApps` hook.
+pub const AppWindow = struct {
+    app: []const u8,
+    title: []const u8,
+    front: bool = false,
+    minimized: bool = false,
 };
 
 pub const Button = enum { left, right, middle };

@@ -365,6 +365,112 @@ fn addPidWindow(x: *X, root: c_ulong, w: c_ulong, pid: i64, out: []PidWindow, n:
     n.* += 1;
 }
 
+/// The bytes of a property of any type (WM_NAME, _NET_WM_NAME, WM_CLASS),
+/// copied into `a`; at most `cap` bytes. Null when unset or not 8-bit.
+fn propBytes(x: *X, a: std.mem.Allocator, win: c_ulong, atom_name: [*:0]const u8, cap: usize) ?[]u8 {
+    const atom = x.f.XInternAtom(x.dpy, atom_name, 1);
+    if (atom == 0) return null;
+    var kind: c_ulong = 0;
+    var format: c_int = 0;
+    var n: c_ulong = 0;
+    var after: c_ulong = 0;
+    var data: ?[*]u8 = null;
+    if (x.f.XGetWindowProperty(x.dpy, win, atom, 0, @intCast((cap + 3) / 4), 0, 0, &kind, &format, &n, &after, &data) != 0) return null;
+    const d = data orelse return null;
+    defer _ = x.f.XFree(d);
+    if (format != 8 or n == 0) return null;
+    return a.dupe(u8, d[0..@min(n, cap)]) catch null;
+}
+
+/// The app name in a WM_CLASS value (`instance\0Class\0`): the class, else
+/// the instance.
+pub fn classOf(wm_class: []const u8) []const u8 {
+    const first_end = std.mem.indexOfScalar(u8, wm_class, 0) orelse return wm_class;
+    const rest = wm_class[first_end + 1 ..];
+    const second = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse rest.len];
+    return if (second.len > 0) second else wm_class[0..first_end];
+}
+
+fn atomIn(list: []const c_ulong, atom: c_ulong) bool {
+    return atom != 0 and std.mem.indexOfScalar(c_ulong, list, atom) != null;
+}
+
+/// The user's open app windows for the `apps` op, front window first, then
+/// top to bottom. Reads _NET_CLIENT_LIST_STACKING (else _NET_CLIENT_LIST;
+/// with no window manager the root's children and grandchildren). Skips the
+/// engine's own windows (`self_pid`), transient dialogs, windows that are
+/// not NORMAL (docks, menus, tooltips), `_NET_WM_STATE_SKIP_TASKBAR`
+/// windows and untitled ones. A window the window manager reports hidden is
+/// minimized. Null on Wayland or without a display.
+pub fn listApps(a: std.mem.Allocator, out: *std.ArrayList(backend.AppWindow), self_pid: i64) backend.Error!void {
+    if (onWayland()) return error.Unsupported;
+    const x = display() orelse return error.Unsupported;
+    const f = x.f;
+    if (f.XQueryTree == null or f.XGetWindowAttributes == null) return error.Unsupported;
+    _ = f.XSetErrorHandler(&ignoreXError);
+    const root = f.XDefaultRootWindow(x.dpy);
+    var list: [256]c_ulong = undefined;
+    var wins: []c_ulong = propWindows(x, root, "_NET_CLIENT_LIST_STACKING", &list);
+    var managed = wins.len > 0;
+    if (!managed) {
+        wins = propWindows(x, root, "_NET_CLIENT_LIST", &list);
+        managed = wins.len > 0;
+    }
+    // Both lists run bottom to top (mapping order for the plain one).
+    var flat: [256]c_ulong = undefined;
+    var nflat: usize = 0;
+    if (managed) {
+        for (0..wins.len) |i| {
+            flat[nflat] = wins[wins.len - 1 - i];
+            nflat += 1;
+        }
+    } else {
+        var kids: [128]c_ulong = undefined;
+        const top = children(x, root, &kids);
+        for (0..top.len) |i| {
+            const w = top[top.len - 1 - i];
+            flat[nflat] = w;
+            nflat += 1;
+            var grand: [4]c_ulong = undefined;
+            for (children(x, w, &grand)) |g| if (nflat < flat.len) {
+                flat[nflat] = g;
+                nflat += 1;
+            };
+            if (nflat + 5 >= flat.len) break;
+        }
+    }
+    const active = prop32(x, root, "_NET_ACTIVE_WINDOW") orelse 0;
+    const atom = struct {
+        fn of(xx: *X, name: [*:0]const u8) c_ulong {
+            return xx.f.XInternAtom(xx.dpy, name, 1);
+        }
+    }.of;
+    const a_normal = atom(x, "_NET_WM_WINDOW_TYPE_NORMAL");
+    const a_hidden = atom(x, "_NET_WM_STATE_HIDDEN");
+    const a_skip = atom(x, "_NET_WM_STATE_SKIP_TASKBAR");
+    for (flat[0..nflat]) |w| {
+        var attrs: WindowAttributes = undefined;
+        if (f.XGetWindowAttributes.?(x.dpy, w, &attrs) == 0) continue;
+        if (attrs.override_redirect != 0) continue;
+        // IsViewable is 2; a managed window may be minimized (unmapped).
+        const viewable = attrs.map_state == 2 and attrs.width > 1 and attrs.height > 1;
+        var state_buf: [32]c_ulong = undefined;
+        const wm_state = state_buf[0..propLongs(x, w, "_NET_WM_STATE", &state_buf)];
+        const hidden = atomIn(wm_state, a_hidden);
+        if (!viewable and !(managed and hidden)) continue;
+        if (atomIn(wm_state, a_skip)) continue;
+        if (prop32(x, w, "WM_TRANSIENT_FOR") != null) continue;
+        var type_buf: [8]c_ulong = undefined;
+        const types = type_buf[0..propLongs(x, w, "_NET_WM_WINDOW_TYPE", &type_buf)];
+        if (types.len > 0 and !atomIn(types, a_normal)) continue;
+        const pid: i64 = if (prop32(x, w, "_NET_WM_PID")) |p| @intCast(p & 0x7fffffff) else 0;
+        if (pid != 0 and pid == self_pid) continue;
+        const title = propBytes(x, a, w, "_NET_WM_NAME", 400) orelse propBytes(x, a, w, "WM_NAME", 400) orelse continue;
+        const app = if (propBytes(x, a, w, "WM_CLASS", 200)) |c| classOf(c) else "";
+        try out.append(a, .{ .app = app, .title = title, .front = w == active and active != 0, .minimized = hidden });
+    }
+}
+
 /// A window at `r` (the X window): GTK windows with client-side decorations
 /// draw their shadow inside it, `gtk` (_GTK_FRAME_EXTENTS: left, right, top,
 /// bottom) says how much; a window manager's frame `wm` (_NET_FRAME_EXTENTS,
@@ -841,6 +947,13 @@ pub fn namedKeysym(name: []const u8) ?KeySym {
         if (n >= 1 and n <= 24) return 0xffbe + @as(KeySym, n - 1);
     }
     return null;
+}
+
+test "WM_CLASS gives the class, else the instance" {
+    try std.testing.expectEqualStrings("Gnome-calculator", classOf("gnome-calculator\x00Gnome-calculator\x00"));
+    try std.testing.expectEqualStrings("xterm", classOf("xterm\x00\x00"));
+    try std.testing.expectEqualStrings("lonely", classOf("lonely"));
+    try std.testing.expectEqualStrings("", classOf(""));
 }
 
 test "drag steps and modifier lookup cannot misbehave" {

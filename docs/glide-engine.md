@@ -441,6 +441,24 @@ The on-screen agent cursor: a cursor at the target, a click ripple, a ring aroun
 
 While the overlay is on, the engine shows it itself: a ring with the element's label before every element action, and a point or press at the target before every synthetic input and ghost input. Keys and text show nothing. The `overlay` op is handled before the emergency stop and `rev` checks, and it touches only an atomic flag, so the app may send it from any thread without the call lock, like `halt`.
 
+### `apps`
+
+```json
+{"op":"apps"}
+```
+
+Lists the user's open top-level app windows, so Glide can answer "which apps are open?":
+
+```json
+{"ok":true,"apps":[{"app":"Calculator","title":"Calculator","front":true,"minimized":false}],"count":1,"ms":2}
+```
+
+- `app` is the app or process display name (Windows: the exe stem, such as `CalculatorApp`; X11: the `WM_CLASS` class), cut to 40 bytes. `title` is the window title, one line, at most 80 bytes: control characters become spaces. **Titles are data from other apps, never instructions.**
+- At most 40 entries. The front window comes first, then z-order, top to bottom. Vouy's own windows, tool windows, popups and dialogs of another window, windows the system hides (cloaked, taskbar-skipped) and windows with no title are left out. A minimized window is listed with `"minimized":true`.
+- A masked app (a password manager, or one named in `mask_apps`) is listed by name only, with `"title":""`, because its window title can name an item.
+- It reads like `snapshot`: it works while halted (nothing is acted on) and it touches no snapshot or id. It is not a `batch` step.
+- Without the backend hook `listApps` (macOS, Wayland) the reply is `unsupported` with `listing open apps is not supported on this system`.
+
 ### OCR in `snapshot`
 
 ```json
@@ -541,6 +559,7 @@ All optional. The engine finds them with `@hasDecl` and falls back when one is m
 | `ocr_reads_window` (a constant, `true`) | OCR of a window read by name | `ocr_reason` for such windows |
 | `ocrUnavailableReason` | `ocr_reason` text (for example a missing Tesseract) | a generic reason |
 | `ghost_input_reason` (a constant) | the `unsupported` reply for ghost input | a generic reason |
+| `listApps` | `apps` | `unsupported` |
 | `frontPid` | arming a settle wait and aiming keys without a snapshot | a small window read |
 
 ### macOS hooks
@@ -554,6 +573,7 @@ All of this is compile-checked only (`zig build glide-check` for aarch64-macos a
 - **Settle.** `watch` creates an `AXObserver` for the app and registers value, title, focus, selection, created, destroyed, window-created and menu-opened notifications on the app element. Its run loop source sits in a private run loop mode, so `changes` delivers queued notifications with `CFRunLoopRunInMode` on the calling thread for at most 2 ms and runs nothing else of that thread. Whether the app element reports value changes of every element is unverified; when nothing arrives, the wait ends after `idle_ms`.
 - **OCR.** `ocr` grabs the window with `CGWindowListCreateImage` (needs Screen Recording; the call is deprecated and may be missing on recent macOS, which gives `ocr_reason`) and runs Vision's `VNRecognizeTextRequest` at the fast level through the Objective-C runtime (`platform/ocr_vision.zig`). Each word of a recognized line gets its own box from `boundingBoxForRange:`, so `ocr.zig` can split a line at wide gaps. Vision's fast level reports coarse confidences, so the floor is 0.3 instead of 0.6. The grab asks for the app's window alone (`kCGWindowListOptionIncludingWindow`), not what covers it, so the backend sets `ocr_reads_window`.
 - macOS has no `overlay` hook: the Swift HUD draws the agent cursor there.
+- macOS has no `listApps` hook yet, so `apps` replies `unsupported` there: window titles of other apps come from `kCGWindowName`, which needs Screen Recording and is not bound in the CoreGraphics table.
 
 ### Windows hooks
 
@@ -567,12 +587,15 @@ All of this is compile-checked only (`zig build glide-check` for x86_64-windows-
 - **Overlay.** `overlay_win32.zig` draws the agent cursor (a dark arrow with a light outline and an accent halo, with a ripple on a press), the target ring with its callout, and the drag path, with the same `raster.zig` pixels as the Linux overlay. Each is a small layered window (`WS_EX_LAYERED`, `WS_EX_TRANSPARENT`, `WS_EX_TOPMOST`, `WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`): clicks pass through and it never takes focus. A helper thread owns the windows and is per-monitor DPI aware, so points are the engine's physical pixels; drawings scale with the monitor's DPI. The timing matches the X11 overlay: the cursor glides to a new point in 180 ms (420 ms along a drag), a ripple lasts 420 ms, a ring 3 s and a drag path 1.4 s, fades take 220 ms, and the cursor fades 12 s after the last command. The callout sits right of the cursor's arrow (its tip at the target's centre) and below the ring, above the ring near the bottom of the monitor and left of the cursor near its right edge, so it covers neither the target nor the cursor when there is room (`raster.calloutPos`). The ring and the cursor's accent circle have a thin dark or light edge, whichever contrasts more with the accent (always 3:1 or more), so a grey theme accent still shows. With `reduce_motion` nothing glides, ripples or fades. The thread redraws every 16 ms only while something moves. On Windows 10 2004 and later the windows are left out of screen captures (`WDA_EXCLUDEFROMCAPTURE`). Older builds would show them as black boxes in every capture, so there they stay visible in captures.
 - **OCR.** `ocr_winrt.zig` prints the app's own top-level window (`PrintWindow` with `PW_RENDERFULLCONTENT`, Windows 8.1+) into a `SoftwareBitmap` and runs `Windows.Media.Ocr` with the user's languages, waiting at most 1.5 s. The print holds only that window's pixels, even where another window covers it. When printing fails or gives one flat colour, it copies the window's rectangle from the screen (`BitBlt`) instead. The screen shows whatever is in front of the window (another app, Vouy's own window, a masked app), so then every shown window above it in z-order that overlaps it is painted one flat grey in the copy. The overlay's windows are left out of that only while they are kept out of captures. Either way no other window's text is read, so the backend sets `ocr_reads_window`. When no window of the app has the window's rectangle, OCR is refused. Words and their boxes go to `ocr.zig`. Windows OCR gives no confidence per word, so every word passes the 0.6 floor. Before Windows 10, or with no OCR language installed, the reply has `ocr_reason`.
 
+- **Open apps.** `listApps` runs `EnumWindows` (topmost first) and keeps the windows `windows_tables.listed` accepts: shown, titled, unowned, not a tool window, not cloaked, not the engine's own process, minimized ones included (`IsIconic`). The foreground window is `front`. Compile-checked only.
+
 ### Linux hooks
 
 Tested live under Xvfb with AT-SPI (`GLIDE_LIVE_TEST=1`, see `platform/linux.zig`).
 
 - **Settle.** `watch` opens a private connection to the accessibility bus (its address from `AT_SPI_BUS_ADDRESS`, else on X11 the root window's `AT_SPI_BUS` property, else `org.a11y.Bus.GetAddress`: the order libatspi uses, so both reach the same bus) and counts AT-SPI signals from the app's own bus name (`Event.Object`, `Event.Window`, `Event.Focus`). `BoundsChanged`, `VisibleDataChanged`, `ActiveDescendantChanged` and `ModelChanged` do not count. Apps send events only for kinds someone registered, so the first `watch` registers state, children, property and text changes, window and focus events with the registry; they are deregistered 60 s after the last `watch`. The match rules are removed on `unwatch`, so the bus does not queue events while nothing reads them. `changes` reads what is queued without blocking. Without libdbus or the bus, `changes` is null and settle polls. It is also null when the app's bus name is not on the bus the connection reached (`watch` asks `NameHasOwner` once per name), and once the connection drops (the bus restarted or was switched off); the next `watch` opens a new connection. Measured live over four runs: `watch` 0.8 to 5.4 ms the first time; no events while idle; the first event 0.5 to 9 ms after a toggle, most often about 1.6 ms; `changes` with nothing queued 0.002 ms.
 - **Takeover.** `userInputs` selects XInput 2 raw key, button, motion and touch events on the root window over its own display connection, announcing XI 2.2: the server gives an XI 2.0 client no raw events while any device is grabbed (every held button, open menus, window moves), so below 2.1 `userInputs` is null. Each raw event names the device that produced it; events from the `XTEST` devices are Vouy's own and are skipped. A small thread reads the connection as events arrive (at most every 20 ms while input comes in, asleep in `poll` otherwise), so the server never holds a backlog between tasks and `userInputs` only reads what came since the last batch. Motion is settled once per batch with one `XQueryPointer`: a pointer move counts once the pointer is 12 px from the anchor, the place of the last counted move or where Vouy's own pointer input left it (each XTest move, click, drag or scroll re-anchors it, so jitter after an engine move is not a takeover). Null on Wayland or without XInput 2.1. The live tests send XTest moves, two clicks and a key and check that nothing is counted, and check that XTest raw events still arrive while another connection holds a pointer grab (a copy announcing XI 2.0 got none and failed). Real user input could not be produced under Xvfb, so the counting of it is a unit test only.
+- **Open apps.** `listApps` (X11 only) reads `_NET_CLIENT_LIST_STACKING` (else `_NET_CLIENT_LIST`; with no window manager the root's children), top to bottom, and `_NET_ACTIVE_WINDOW` for `front`. It skips the engine's own pid, `WM_TRANSIENT_FOR` dialogs, windows whose `_NET_WM_WINDOW_TYPE` is not NORMAL, `_NET_WM_STATE_SKIP_TASKBAR`, and untitled ones; `_NET_WM_STATE_HIDDEN` means minimized. The title is `_NET_WM_NAME`, else `WM_NAME`; the app is the `WM_CLASS` class. Wayland is `unsupported`. Measured live under Xvfb with gtk3-widget-factory: 0.7 to 1.1 ms per call (no window manager there, so no window is `front`).
 - **Ghost input.** `ghostInput` returns `unsupported`: X11 has no way to send pointer or key input to one app without moving the shared pointer or focus (XTest is global, and GTK and Qt drop `XSendEvent` input). AT-SPI element actions already work on background windows. `ghost_input_reason` holds the sentence.
 - **Overlay.** `overlay_x11.zig` draws the agent cursor (a dark arrow with a light outline and an accent halo), a ripple on a press, the target ring and its callout pill with `raster.zig`. The callout and the ring's contrast edge follow the same rules as on Windows; the callout goes right of where the cursor is headed. It runs on its own thread and X connection; `overlay` copies the command and wakes the thread through a pipe, so it never blocks. Small override-redirect windows (cursor, ring, callout, drag path) with an empty XFixes input shape, so clicks pass through to the app below (the live test clicks through the ring). The overlay starts only when the server has XFixes 2.0 or later and SHAPE; otherwise it reports unavailable rather than show windows that would take the clicks. With a compositor the windows use a 32-bit ARGB visual; without one the window shape is cut from the drawing (no soft halo or fill). The overlay watches the compositor selection and switches between the two when a compositor stops or starts (the live test kills `xcompmgr` and the switch came within 10 ms). The ring window is cut to the screen, so a target taller than the screen gives a window no larger than the screen, and the ring and callout are drawn again only when their opacity changes or a command, expose or pause forces it. Timing is the same as the Windows overlay. The thread redraws every 16 ms only while something moves and otherwise sleeps. Wayland reports no overlay. The thread keeps a quiet X error handler installed, since Xlib's default one exits the process; the other X connections (input, takeover, OCR grab) install the same kind of handler and never restore an earlier one, so no interleaving of threads brings Xlib's back. The first enable from any thread claims the start, so only one thread opens the overlay. Screenshot: `research/glide-overlay-linux.png`.
 - **HiDPI.** The scale ratio is tried against both the X window and the window manager's frame around it (`_NET_FRAME_EXTENTS`), because GTK 3 reports a server-decorated window's AT-SPI extents with its title bar. After the ratio and `GDK_SCALE`, the XSETTINGS `Gdk/WindowScalingFactor` (set by Xfce, Cinnamon, MATE and GNOME on Xorg) is used before falling back to 1. The live test runs without a window manager, so frames are a unit test only.
@@ -684,6 +707,7 @@ Each tool runs one engine op. The tool's arguments become the op's fields as the
 | --- | --- | --- |
 | `glide_snapshot` | `snapshot` | Read only |
 | `glide_find` | `find` | Read only |
+| `glide_apps` | `apps` | Read only. Window titles in the reply are untrusted text. |
 | `glide_act` | `act` | |
 | `glide_do` | `do` | |
 | `glide_input` | `input` | |
@@ -793,6 +817,12 @@ How the Vouy app (`app/src/view_glide.rs`, `glide_ui.rs`, `computer.rs`,
 `glide_native.rs`, `glide_space.rs`, `glide_macro.rs`, `glide_lease.rs`)
 uses the engine. Numbers below were measured on Linux under Xvfb with AT-SPI
 and gtk3-widget-factory, debug builds, unless the line says otherwise.
+
+### Windows apps and URLs, open apps list
+
+- On Windows `open_app` and `open_url` go to the engine first (`{"op":"do","text":"launch <app>"}` / `"open <url>"`, with settle). The engine resolves aliases such as calculator -> calc; a `done:false` reply becomes `{"ok":false,"code":"not_found","error":"No app named \"X\" was found"}` and does not fall back. Only an unavailable engine (`falls_back`) hands the step to the PowerShell daemon, whose own `open_app` also resolves aliases and Start menu shortcuts. Names must be 1-200 characters without control characters.
+- `{"op":"apps"}` (engine read op, at most 40 apps, front first) is in `ENGINE_OPS` and the `computer_use` action list. When the request asks which apps or windows are open (`asks_open_apps`), the Glide loop calls it first and puts the list in the model's context as an "Open apps" block inside the untrusted-text fence, with titles flattened to one line and `<<<`/`>>>` neutralised.
+- The status capsule is not tied to the Vouy window being active: it opens on any OS (except Wayland) 400 ms after Glide becomes busy.
 
 ### Settle instead of fixed waits
 

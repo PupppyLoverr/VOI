@@ -111,6 +111,33 @@ const os_clock = switch (builtin.os.tag) {
     },
 };
 
+/// The `apps` reply: at most this many windows, titles and app names cut to
+/// these many bytes.
+pub const apps_max = 40;
+const apps_title_cap = 80;
+const apps_app_cap = 40;
+
+/// Window text as one line: control characters (a newline, an escape
+/// sequence) become spaces, runs of spaces one, then trimmed and cut at
+/// `cap` bytes on a character boundary. Titles are data, never instructions.
+fn oneLine(a: Allocator, s: []const u8, cap: usize) error{OutOfMemory}![]const u8 {
+    const clean = try dom.cleanText(a, s, 4 * cap);
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.unicode.Utf8View.initUnchecked(clean).iterator();
+    var gap = false;
+    while (it.nextCodepointSlice()) |cp| {
+        const ctl = cp.len == 1 and (cp[0] < 0x20 or cp[0] == 0x7f) or (cp.len == 2 and cp[0] == 0xC2 and cp[1] < 0xA0);
+        if (ctl or std.mem.eql(u8, cp, " ")) {
+            gap = true;
+            continue;
+        }
+        if (gap and out.items.len > 0) try out.append(a, ' ');
+        gap = false;
+        try out.appendSlice(a, cp);
+    }
+    return dom.truncateUtf8(out.items, cap);
+}
+
 pub const default_max_nodes = 300;
 pub const max_max_nodes = 2000;
 /// The wall-clock budget of tier 1's second, whole-window read.
@@ -423,7 +450,7 @@ pub fn Engine(comptime P: type) type {
                     .opts => |x| c.settle = x,
                 }
             }
-            const ops = .{ "probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config", "halt", "resume", "settle", "takeover", "web_open" };
+            const ops = .{ "probe", "snapshot", "act", "find", "do", "input", "batch", "classify", "config", "halt", "resume", "settle", "takeover", "web_open", "apps" };
             inline for (ops) |name| {
                 if (std.mem.eql(u8, op, name)) {
                     const ok = try @field(Self, "op_" ++ name)(self, c, o);
@@ -1252,6 +1279,44 @@ pub fn Engine(comptime P: type) type {
             halted.store(true, .release);
             try c.begin(true);
             try c.field("halted", true);
+            return c.end();
+        }
+
+        /// The user's open top-level app windows (`{"op":"apps"}`). Titles are
+        /// untrusted text: one line, at most `apps_title_cap` bytes. A masked
+        /// app is listed by name only. Reads like `snapshot`, so it also
+        /// works while halted.
+        fn op_apps(self: *Self, c: *Ctx, _: *const Object) E!bool {
+            if (comptime !@hasDecl(P, "listApps"))
+                return c.fail(.unsupported, "listing open apps is not supported on this system", .{});
+            const t0 = clockNs();
+            var raw: std.ArrayList(backend.AppWindow) = .empty;
+            P.listApps(c.a, &raw) catch |e| return c.backendFail(e, "apps", P.probe().reason);
+            var list: std.ArrayList(backend.AppWindow) = .empty;
+            // The front window leads whatever order the backend used.
+            for ([_]bool{ true, false }) |want_front| for (raw.items) |w| {
+                if (w.front != want_front or list.items.len >= apps_max) continue;
+                const app = try oneLine(c.a, w.app, apps_app_cap);
+                const title = try oneLine(c.a, w.title, apps_title_cap);
+                if (app.len == 0 and title.len == 0) continue;
+                // A masked app is listed by name only.
+                const masked = safety.isSensitiveApp(app, title, self.mask_apps.items);
+                try list.append(c.a, .{ .app = app, .title = if (masked) "" else title, .front = w.front, .minimized = w.minimized });
+            };
+            try c.begin(true);
+            try c.js.objectField("apps");
+            try c.js.beginArray();
+            for (list.items) |w| {
+                try c.js.beginObject();
+                try c.field("app", w.app);
+                try c.field("title", w.title);
+                try c.field("front", w.front);
+                try c.field("minimized", w.minimized);
+                try c.js.endObject();
+            }
+            try c.js.endArray();
+            try c.field("count", list.items.len);
+            try c.field("ms", (clockNs() -| t0 + std.time.ns_per_ms / 2) / std.time.ns_per_ms);
             return c.end();
         }
 
@@ -4041,4 +4106,86 @@ test "live: act with settle on the real backend" {
     }
     var idle = try Live.run(&e, "{\"op\":\"settle\",\"idle_ms\":120}");
     idle.deinit();
+}
+
+test "apps: lists windows front first, cleaned, capped and masked" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    fake.apps = &.{
+        .{ .app = "Mail", .title = "Inbox (3)" },
+        .{ .app = "Editor", .title = "Notes\n\x1b[31m  draft\ttwo ", .front = true, .minimized = false },
+        .{ .app = "Terminal", .title = "", .minimized = true },
+        .{ .app = "KeePassXC", .title = "Bank login - KeePassXC" },
+        .{ .app = "", .title = "" },
+    };
+    const out = try call(&e, "{\"op\":\"apps\"}");
+    defer testing.allocator.free(out);
+    var parsed = try std.json.parseFromSlice(Value, testing.allocator, out, .{});
+    defer parsed.deinit();
+    const r = parsed.value.object;
+    try testing.expect(r.get("ok").?.bool);
+    try testing.expectEqual(@as(i64, 4), r.get("count").?.integer);
+    try testing.expect(r.get("ms") != null);
+    const apps = r.get("apps").?.array.items;
+    try testing.expectEqualStrings("Editor", apps[0].object.get("app").?.string);
+    try testing.expect(apps[0].object.get("front").?.bool);
+    try testing.expectEqualStrings("Notes [31m draft two", apps[0].object.get("title").?.string);
+    try testing.expectEqualStrings("Mail", apps[1].object.get("app").?.string);
+    try testing.expect(apps[2].object.get("minimized").?.bool);
+    // The password manager is listed by name only.
+    try testing.expectEqualStrings("KeePassXC", apps[3].object.get("app").?.string);
+    try testing.expectEqualStrings("", apps[3].object.get("title").?.string);
+    // Also while halted (a read, like snapshot), but never inside a batch.
+    halted.store(true, .release);
+    try expectReply(&e, "{\"op\":\"apps\"}", &.{ "\"ok\":true", "\"Mail\"" });
+    halted.store(false, .release);
+    try expectReply(&e, "{\"op\":\"batch\",\"steps\":[{\"op\":\"apps\"}]}", &.{ "\"ok\":false", "\"code\":\"bad_request\"" });
+    fake.apps_error = error.PermissionDenied;
+    try expectReply(&e, "{\"op\":\"apps\"}", &.{"\"code\":\"permission\""});
+}
+
+test "apps: at most 40 windows, titles cut at 80 bytes" {
+    var e = setup();
+    defer teardown(&e) catch unreachable;
+    const many = comptime blk: {
+        const long: [100]u8 = @splat('t');
+        var w: [60]backend.AppWindow = undefined;
+        for (&w, 0..) |*slot, i| slot.* = .{ .app = "App", .title = &long, .front = i == 55 };
+        break :blk w;
+    };
+    fake.apps = &many;
+    const out = try call(&e, "{\"op\":\"apps\"}");
+    defer testing.allocator.free(out);
+    var parsed = try std.json.parseFromSlice(Value, testing.allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 40), parsed.value.object.get("count").?.integer);
+    const apps = parsed.value.object.get("apps").?.array.items;
+    try testing.expectEqual(@as(usize, 40), apps.len);
+    try testing.expect(apps[0].object.get("front").?.bool);
+    try testing.expectEqual(@as(usize, 80), apps[0].object.get("title").?.string.len);
+}
+
+test "apps: unsupported when the backend has no listApps" {
+    var e: Engine(@import("platform/none.zig")) = .{};
+    defer e.deinit(testing.allocator);
+    const out = try e.handle(testing.allocator, "{\"op\":\"apps\"}");
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "\"code\":\"unsupported\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "listing open apps is not supported") != null);
+}
+
+// Live test against the real backend: the open windows. Skipped unless
+// GLIDE_LIVE_TEST=1 (see linux.zig).
+test "live: apps lists the open windows" {
+    if (builtin.os.tag != .linux or std.c.getenv("GLIDE_LIVE_TEST") == null) return error.SkipZigTest;
+    var e: Engine(backend.Platform) = .{};
+    defer e.deinit(testing.allocator);
+    for (0..3) |_| {
+        const t0 = os_clock.now();
+        const out = try e.handle(testing.allocator, "{\"op\":\"apps\"}");
+        defer testing.allocator.free(out);
+        std.debug.print("{d:.2} ms  apps -> {s}\n", .{ @as(f64, @floatFromInt(os_clock.now() - t0)) / std.time.ns_per_ms, out[0..@min(out.len, 600)] });
+        try testing.expect(std.mem.indexOf(u8, out, "\"ok\":true") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "gtk3-widget-factory") != null or std.mem.indexOf(u8, out, "Widget Factory") != null);
+    }
 }

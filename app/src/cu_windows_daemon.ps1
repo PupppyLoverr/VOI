@@ -461,8 +461,23 @@ function Handle-Request($req) {
         $app = ("" + $req.app).Trim()
         if (-not $app) { return @{ ok = $false; error = "Missing app name" } }
         Send-Overlay "open_app" -1 -1 "Open $app" "" 0 0
-        Start-Process $app
-        return @{ ok = $true; opened = $app }
+        if ($app.Length -gt 200 -or $app -match '[\x00-\x1f]') { return @{ ok = $false; error = "Invalid app name" } }
+        $aliases = @{ calculator = "calc"; calc = "calc"; paint = "mspaint"; "task manager" = "taskmgr"; "command prompt" = "cmd"; cmd = "cmd"; "file explorer" = "explorer"; explorer = "explorer"; "control panel" = "control"; "snipping tool" = "snippingtool"; wordpad = "write"; notepad = "notepad"; "windows terminal" = "wt"; terminal = "wt"; powershell = "powershell"; settings = "ms-settings:" }
+        $key = $app.ToLower()
+        $names = @()
+        if ($aliases.ContainsKey($key)) { $names += $aliases[$key] }
+        $names += $app
+        foreach ($n in $names) {
+            try { Start-Process $n -ErrorAction Stop; return @{ ok = $true; opened = $app } } catch { }
+        }
+        # Last resort: a Start menu shortcut whose name matches.
+        $roots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs")
+        $lnk = Get-ChildItem -Path $roots -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.BaseName -like "*$app*" } | Select-Object -First 1
+        if ($lnk) {
+            try { Start-Process $lnk.FullName -ErrorAction Stop; return @{ ok = $true; opened = $app } } catch { }
+        }
+        return @{ ok = $false; error = "No app named `"$app`" was found" }
     }
     if ($action -eq "open_url") {
         $url = ("" + $req.url).Trim()

@@ -70,7 +70,7 @@ pub enum Class {
 }
 
 const READ_OPS: &[&str] = &[
-    "snapshot", "find", "locate", "probe", "classify", "read_ui", "inspect_state", "screenshot", "clipboard_get", "wait",
+    "snapshot", "find", "apps", "locate", "probe", "classify", "read_ui", "inspect_state", "screenshot", "clipboard_get", "wait",
     "overlay", "settle", "takeover", "config", "halt", "resume", "halo", "activity", "end_session",
 ];
 
@@ -78,7 +78,7 @@ const READ_OPS: &[&str] = &[
 const FOCUS_ACTIONS: &[&str] = &["focus", "show_menu", "expand"];
 
 /// Read steps a batch may carry beside element actions.
-const BATCH_READS: &[&str] = &["snapshot", "find", "locate", "classify", "probe", "settle", "wait", "screenshot", "read_ui", "inspect_state"];
+const BATCH_READS: &[&str] = &["snapshot", "find", "apps", "locate", "classify", "probe", "settle", "wait", "screenshot", "read_ui", "inspect_state"];
 
 /// The op of a request or batch step. The engine shape names it in `op`; the
 /// `computer_use` shape names it in `action`.

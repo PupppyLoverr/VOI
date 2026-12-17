@@ -134,7 +134,7 @@ pub fn select(space: &GlideSpace) {
 
 /// Ops that only read, so they still travel to a host while this computer's
 /// stop is on.
-const HOST_READS: &[&str] = &["snapshot", "find", "probe", "classify", "settle", "halt", "resume"];
+const HOST_READS: &[&str] = &["snapshot", "find", "apps", "probe", "classify", "settle", "halt", "resume"];
 
 /// The refusal for a host action while this computer's stop is on. Nothing
 /// is sent.

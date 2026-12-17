@@ -363,6 +363,26 @@ pub fn standsIn(f: WindowFacts, self_pid: u32) bool {
         !f.owned and !f.tool and !f.cloaked and !f.iconic;
 }
 
+/// Whether a window is listed by the `apps` op: what Alt+Tab shows (shown,
+/// titled, unowned, not a tool window, not cloaked), minimized ones too, but
+/// never the engine's own process (Vouy's windows).
+pub fn listed(f: WindowFacts, self_pid: u32) bool {
+    return f.pid != self_pid and f.visible and f.titled and !f.owned and !f.tool and !f.cloaked;
+}
+
+test "apps lists what Alt+Tab shows, minimized too, never Vouy's own" {
+    const self: u32 = 4242;
+    try std.testing.expect(listed(.{ .pid = 7 }, self));
+    try std.testing.expect(listed(.{ .pid = 7, .iconic = true }, self));
+    try std.testing.expect(listed(.{ .pid = 7, .above = true }, self));
+    try std.testing.expect(!listed(.{ .pid = self }, self));
+    try std.testing.expect(!listed(.{ .pid = 7, .visible = false }, self));
+    try std.testing.expect(!listed(.{ .pid = 7, .titled = false }, self));
+    try std.testing.expect(!listed(.{ .pid = 7, .owned = true }, self));
+    try std.testing.expect(!listed(.{ .pid = 7, .tool = true }, self));
+    try std.testing.expect(!listed(.{ .pid = 7, .cloaked = true }, self));
+}
+
 test "the engine's own window is never the target" {
     const self: u32 = 4242;
     try std.testing.expect(!foregroundIsTarget(self, self));

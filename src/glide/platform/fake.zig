@@ -89,6 +89,9 @@ pub var menu_items: []const MenuItem = &.{};
 /// This many `menuShortcut` calls find nothing, as when the item the lookup
 /// found changed before the press.
 pub var menu_press_misses: usize = 0;
+/// What `listApps` reports, and the error it returns instead.
+pub var apps: []const backend.AppWindow = &.{};
+pub var apps_error: ?backend.Error = null;
 /// When false, `overlay` is absent in effect: calls are not logged.
 pub var overlay_log: bool = true;
 /// Words `ocr` recognizes, in window-relative pixels.
@@ -115,6 +118,8 @@ pub fn reset() void {
     nodes = &.{};
     capture_error = null;
     capture_gap = null;
+    apps = &.{};
+    apps_error = null;
     action_errors = .initFill(null);
     input_error = null;
     open_error = null;
@@ -255,6 +260,11 @@ pub fn releaseHandle(handle: usize) void {
 pub fn openApp(name_or_path: []const u8) backend.Error!void {
     if (open_error) |e| return e;
     record("open_app {s}", .{name_or_path});
+}
+
+pub fn listApps(a: std.mem.Allocator, out: *std.ArrayList(backend.AppWindow)) backend.Error!void {
+    if (apps_error) |e| return e;
+    try out.appendSlice(a, apps);
 }
 
 pub fn openUrl(url: []const u8) backend.Error!void {

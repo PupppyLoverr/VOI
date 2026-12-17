@@ -230,6 +230,11 @@ pub fn Traced(comptime P: type) type {
             return P.ocrUnavailableReason();
         }
 
+        pub fn listApps(a: std.mem.Allocator, out: *std.ArrayList(backend.AppWindow)) backend.Error!void {
+            if (comptime !@hasDecl(P, "listApps")) return error.Unsupported;
+            return P.listApps(a, out);
+        }
+
         pub fn frontPid() ?i64 {
             if (comptime !@hasDecl(P, "frontPid")) return null;
             return P.frontPid();
