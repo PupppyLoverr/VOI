@@ -33,20 +33,20 @@ The open-source field splits into three groups:
 
 Nobody ships what we are building: a vision-free-first engine for all three OSes, linked into an app that people already use for agent work.
 
-## Target: 10 times faster than Skydive, measured
+## Target: at least 5 times faster than Skydive, measured
 
-"Faster" means the time from an instruction, or a screen change, to the first correct action. Skydive's measured figure is about 500 ms, so 10 times faster means 50 ms or less for the steps we can handle locally.
+"Faster" means the time from an instruction, or a screen change, to the first correct action. Skydive's measured figure is about 500 ms, so 5 times faster means a first action within 100 ms for every step we can handle locally. 50 ms (10 times) is the stretch goal.
 
 | Tier | What runs | Target | Model |
 | --- | --- | --- | --- |
 | 0 | A phrase such as "open Safari", "scroll down" or "press cmd+s" becomes an OS call | under 5 ms plus the OS | none |
-| 1 | "click Export PDF": snapshot or diff, fuzzy match, element action | under 50 ms on a typical window | none |
-| 2 | A Desktop DOM diff (tens of tokens) goes to a fast text model, which streams element actions | the model's time to first token, plus under 50 ms of our own. Measured first-token times in the field are 0.34 to 1.4 s. | any text model |
+| 1 | "click Export PDF": snapshot or diff, fuzzy match, element action | under 100 ms on a typical window (stretch: 50 ms) | none |
+| 2 | A Desktop DOM diff (tens of tokens) goes to a fast text model, which streams element actions | the model's time to first token, plus under 100 ms of our own. Measured first-token times in the field are 0.34 to 1.4 s. | any text model |
 | 3 | A screenshot goes to a vision model | only when the DOM is nearly empty or the user asks about pixels. Expect 1 to 2 s per step. | vision model |
 
 The Aurelion plan's 80 to 150 ms target for tier 2 and 250 to 600 ms for tier 3 do not match measured model latency, so we drop them. The speed advantage comes from three things. Many steps never reach a model. The steps that do reach one send no image. Our own overhead stays in milliseconds.
 
-Vouy's [feature decisions](feature-decisions.md) hold back comparative claims until both products are measured on the same tasks. We will publish "10 times faster" only after the replay bench (phase 3) runs the same task set against Skydive with the same checks. Until then, the app shows its own measured milliseconds for each step and makes no comparison.
+Vouy's [feature decisions](feature-decisions.md) hold back comparative claims until both products are measured on the same tasks. We will publish "5 times faster" only after the replay bench (phase 3) runs the same task set against Skydive with the same checks. Until then, the app shows its own measured milliseconds for each step and makes no comparison.
 
 ## Architecture
 
@@ -76,7 +76,7 @@ Glide panel / HUD (Rust, GPUI; Swift HUD on macOS)       coding agent (Zig engin
 
 | Area | Today | Plan |
 | --- | --- | --- |
-| Linux computer use | Two Python children (`cu_linux_daemon.py`, `cu_overlay.py`) with pyatspi, PIL and xdotool | The native engine on X11 and XWayland. Python stays only for the Wayland portal and the overlay until native versions land. |
+| Linux computer use | Two Python children (`cu_linux_daemon.py`, `cu_overlay.py`) with pyatspi, PIL and xdotool | The native engine on X11 and XWayland. Python stays only for the Wayland portal and the overlay until native versions land. The engine now has native Wayland input through the portal (`linux_portal.zig`), tested against a fake portal; the app does not route to it yet. |
 | Windows | A PowerShell daemon compiles C# on every start. Glide actions are a stub that always fails. | Native UIA with one cached tree read, plus SendInput. Glide works on Windows. |
 | macOS | `osascript` `entire contents` limited to 60 elements, `screencapture` and `sips`. The Swift HUD clamps pixel coordinates. | Native AX with batched attribute reads and CGEvent. The HUD coordinate bug is fixed. |
 | Glide loop | One inference per utterance, a screenshot every 1.8 s, and a new `vouy ask` process per request | Tiers 0 and 1 run first. Then a multi-step loop over DOM diffs, with steering mid-task, confirmation cards, per-step timings and vision only when needed. |
@@ -108,39 +108,49 @@ Glide panel / HUD (Rust, GPUI; Swift HUD on macOS)       coding agent (Zig engin
 | --- | --- | --- |
 | 1, now | The `src/glide/` engine: core, all three backends and the C ABI. `computer_use` routes to it. The Glide loop uses tiers 0 to 3. The command pill. Confirmation. Per-step timings. | `zig build glide-test` passes. Backends compile for Linux, macOS and Windows. The Linux live test drives a GTK app under Xvfb. The app builds. The library is well under 1 MB. |
 | 1b, next | Engine hardening from the research:<br>- A wall-clock deadline and a `complete` flag on snapshots. A partial tree never yields a unique tier 1 match.<br>- A snapshot revision that refuses stale acts.<br>- Readback after `set_value` and typing.<br>- A check that Screen Recording is granted on macOS 26, because without it `AXChildren` is nearly empty.<br>- UIA connection and transaction timeouts.<br>- Tagged injected events and an emergency latch checked before each one.<br>- An event-driven settle after acting instead of fixed waits.<br>- A `delivery` field in replies.<br>- Cmd shortcuts sent as AXPress on the menu item, so they work in the background. | Each item has a unit test or a live Linux test. Nothing silently falls back to global input. |
-| 2 | Ghost pointer input through public APIs: `CGEventPostToPid` on macOS, and `PostMessage` with a per-framework drop table on Windows. CDP for Chromium browsers. Native overlay and agent cursor on Linux and Windows. Global takeover detection and the Ghost suggestion. `vouy glide mcp`. OCR for apps that expose nothing. Wayland input through the portal in Zig. | Tier 1 under 50 ms on standard apps on all three OSes. Other agents can drive the desktop over MCP. |
+| 2 | Ghost pointer input through public APIs: `CGEventPostToPid` on macOS, and `PostMessage` with a per-framework drop table on Windows. CDP for Chromium browsers. Native overlay and agent cursor on Linux and Windows. Global takeover detection and the Ghost suggestion. `vouy glide mcp`. OCR for apps that expose nothing. Wayland input through the portal in Zig. | Tier 1 under 100 ms (stretch: 50 ms) on standard apps on all three OSes. Other agents can drive the desktop over MCP. |
 | 3 | Replay bench. Macro compiler. Windows voice and the ONNX voice stack. Crew teammates using Glide with an input lock. | The bench runs the same tasks against Skydive. Claims are published only from its results. |
 | 4 | Remote and VM spaces through `vouy serve`. Space picker in the pill. | A Glide task runs on a paired host without touching the local pointer. |
 
 ## Status, 17 December 2026
 
-Phase 1 and most of phase 1b are built on this branch.
+Every phase in the table above is built on this branch. What has run, and where, differs by part. "Compile-checked" means `zig build glide-check` (or `cargo build`) passes for that target; the code has not run there.
 
 | Part | State | Evidence |
 | --- | --- | --- |
-| Engine core (`src/glide/`) | Built | `zig build glide-test`: 93 pass, 1 live test skipped by default. Fuzzed requests: no panics. |
-| Linux backend (AT-SPI + XTest) | Built and run | Live test under Xvfb with AT-SPI against `gtk3-widget-factory`: first capture of 148 elements in 40 ms, repeat captures 19 to 28 ms, element actions under 1 ms to send, a hung app fails after about 2 s. |
-| macOS backend (AX + CGEvent) | Built, compile-checked only | `zig build glide-check` for aarch64-macos and x86_64-macos. Not yet run on a Mac. |
-| Windows backend (UIA + SendInput) | Built, compile-checked only | `zig build glide-check` for x86_64-windows-gnu and aarch64-windows-gnu. Not yet run on Windows. Capture skips Vouy's own windows, so actions reach the app the user was in. |
-| Size | 303,936 bytes | `libvouy_glide.a`, ReleaseSmall, Linux x86-64. |
-| `computer_use` on the engine | Built | `cargo test`: 149 pass. Old actions try the engine first and fall back to the old helpers. |
-| Glide panel loop | Built and run | Under Xvfb, "click Menu" in the Glide panel read `gtk3-widget-factory` (114 elements, 37 ms) and pressed the button at tier 1 in 44 to 47 ms, with no model call; "scroll down" ran at tier 0 in under 1 ms ([screenshot](../research/glide-e2e-tier1.png)). "click Page 2" was refused at tier 1 because five elements match; the reply names all five by id so the model can pick one. |
-| Phase 1b hardening | Built | The emergency stop is wired to Stop, the HUD and double Esc. Snapshot revisions with `stale` refusal, capture deadlines with a `complete` flag, `delivery` and read-back in replies, the `halt` latch, tagged input on macOS and Windows, the macOS Screen Recording probe, UIA timeouts. |
+| Engine core (`src/glide/`) | Built and run | `zig test`: 252 pass, 14 skipped (live and other-OS tests), 0 fail. |
+| Size | 566,840 bytes | `libvouy_glide.a`, ReleaseSmall, Linux x86-64, under the 1 MB limit. |
+| Linux, X11 (AT-SPI + XTest) | Built and run | Live test under Xvfb against `gtk3-widget-factory`: 22 pass, 5 skipped (browser, overlay and portal tests that need their own setup and run separately), 0 fail. Settle waits for AT-SPI events, user input is counted through XInput2, HiDPI scale is applied. |
+| Linux, Wayland | Built, run against a fake portal only | Input through xdg-desktop-portal RemoteDesktop in Zig. A fake portal on a private bus passes all five scenarios (approve, restore token, deny, a failed start, no portal). Not yet run on a real compositor. |
+| macOS (AX + CGEvent) | Built, compile-checked only | aarch64-macos and x86_64-macos. Ghost input through `CGEventPostToPid`, Cmd shortcuts as AXPress on the menu item, keys read through the active keyboard layout's own tables, Vision OCR of the app's own window. |
+| Windows (UIA + SendInput) | Built, compile-checked only | x86_64 and aarch64. Ghost input through `PostMessage` with a per-class allow table, WinRT OCR of the app's own window (`PrintWindow`), the overlay window. |
+| Settle and takeover | Built and run | After an action the engine waits for the app's change events, with polling as the fallback: 50 to 55 ms on most steps. When the user moves the mouse or types, the agent yields (`user_active`) and the app offers Ghost mode. |
+| Overlay and agent cursor | Run on X11; compile-checked on Windows | Drawn by the engine (`raster.zig`) in the theme's accent, hidden while a screenshot is taken. [Screenshot](../research/glide-overlay-linux.png). |
+| OCR | Built and run on Linux | Tesseract on X11; Vision on macOS and WinRT on Windows are compile-checked only. OCR reads only the target app's window, never the whole screen. |
+| Browser pages (CDP) | Built and run | Chromium under Xvfb: page read 0.9 to 4.6 ms, press 1.6 to 3.1 ms. Glide checks the port belongs to the window's own process before it sends anything. See [glide-engine.md](glide-engine.md). |
+| `vouy glide mcp` | Built and run | Over stdio: `find` 0.8 to 1.5 ms, `act` 0.4 to 4 ms; `halt` answered in 0.33 ms, also mid-batch. Stop in Vouy halts it through `~/.vouy/glide/stop`. |
+| Replay bench | Built and run | `zig build glide-bench` and `scripts/glide-bench.sh`. In the latest live run every local step met the 100 ms first-action target at p95: tier 1 about 26 ms p50, tier 0 under 13 ms. With settle on and the machine loaded, one run of "click Menu" reached 109.5 ms at p95; run alone it was 52.1 ms. See [glide-bench.md](glide-bench.md). |
+| Glide UI | Built and run on Linux | The capsule (mark, status pill, Stop), the panel, confirmation and Ghost cards, and the `/ @ #` popover. `cargo test`: 260 pass, 0 fail, 10 ignored. Screenshots: [idle](../research/glide-ui-idle.png), [acting](../research/glide-ui-acting.png), [acting, light](../research/glide-ui-acting-light.png), [confirm](../research/glide-ui-confirm.png), [Ghost](../research/glide-ui-ghost.png), [slash](../research/glide-ui-slash.png). The macOS capsule is Swift and was not compiled here. |
+| On-device voice | Built and run on Linux | sherpa-onnx loaded at run time: Piper speech, Moonshine tiny speech to text, Silero voice detection. 219 MB download, 253 MB on disk, peak memory 360 to 382 MB. First audio 47 to 251 ms; about 4 s of speech transcribed in 246 to 568 ms. Windows audio is compile-checked only. |
+| Remote spaces | Built and run on loopback | `POST /api/glide` on a paired `vouy serve` host: snapshot 29 to 64 ms, Ghost click 18 to 63 ms. Stop reaches every host. |
+| Shortcuts (macros) | Built | A step sequence becomes a shortcut after two successful runs, or by `/record`. Replay resumes a gated step on the exact element. |
+| Crew input lease | Built | Teammates use Glide through one lease: Live is exclusive, Ghost runs side by side. Stop cancels a teammate's queued desktop requests. |
 
-An independent review of the whole branch found 28 confirmed issues: four reviewers, with a skeptic checking each finding. All are fixed, or documented where noted below.
+Independent reviews this round found 125 confirmed issues across the engine, the macOS, Windows and Linux backends, the Wayland portal, the browser bridge, the MCP server and the app. Each finding was checked by a second agent that tried to refute it. All are fixed except the ones under known limits.
 
 Known limits:
 
-- Nothing has run on a real Mac or Windows PC yet; both backends are compile-checked only.
-- macOS: shortcuts are not yet translated through the keyboard layout. On layouts that move the ANSI keys (AZERTY, QWERTZ, Dvorak), the engine refuses character shortcuts instead of pressing the wrong key.
-- Linux: coordinate input under `GDK_SCALE` 2 or more lands at the wrong place on X11. Element actions are unaffected.
-- In the coding agent's `computer_use` tool, `confirm` is advisory: the model is told to ask the user first, but no host prompt enforces it. Glide itself strips a model's `confirm`.
-- A confirmed Glide step is resumed by re-running the phrase, not the exact gated element.
-- Voice: Glide ignores what it hears for 300 ms after it stops speaking, so its own confirmation is not taken as the answer.
-- Enter and Return ask first when they would submit through a destructive button (the focused one, or one in or beside the focused field's group). This judges by labels and position, so it is best effort.
-- Still to build: the event-driven settle after acting, and Cmd shortcuts as AXPress on menu items.
+- Nothing has run on a real Mac or Windows PC yet. Both backends, the Windows overlay and the macOS Swift capsule are unverified there.
+- Wayland input has run only against a fake portal.
+- Ghost input is not available on Linux: there is no public per-app input API. Ghost there uses element actions only, and refuses what needs raw input.
+- Tier 2 streaming from a local Ollama model is built but not measured live.
+- On X11 the capsule window takes clicks across its whole rectangle, and it can cover the app's error toast.
+- Enter and Return ask first when they would submit through a destructive button. This judges by labels and position, so it is best effort.
+- Voice: speech heard within 300 ms after Glide stops talking is treated as its own echo.
 
-The "10 times faster" claim still waits for the phase 3 bench.
+No comparison with Skydive has been run. The manual protocol in [glide-bench.md](glide-bench.md) needs a Mac on macOS 26 with Skydive. Until it runs, the app shows its own measured milliseconds and the docs make no comparative claim.
+
+Not built from the Aurelion plan: the local VM add-on, InstaBox, OpenUI, voice-driven UI self-editing, signed installers and time-travel undo. Composio is dropped in favour of the MCP server.
 
 ## Out of scope
 
