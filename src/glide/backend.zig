@@ -112,4 +112,7 @@ test {
     _ = Platform;
     _ = @import("platform/none.zig");
     _ = @import("platform/fake.zig");
+    // The pure tables of the other OSes' backends run on every host.
+    _ = @import("platform/darwin_tables.zig");
+    _ = @import("platform/windows_tables.zig");
 }

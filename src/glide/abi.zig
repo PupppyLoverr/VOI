@@ -19,12 +19,14 @@ const glide = @import("glide.zig");
 
 const gpa = std.heap.c_allocator;
 
-export fn vouy_glide_call(req: [*]const u8, req_len: usize, out_len: *usize) ?[*]u8 {
-    const reply = api.handle(gpa, req[0..req_len]) catch {
-        out_len.* = 0;
+export fn vouy_glide_call(req: ?[*]const u8, req_len: usize, out_len: ?*usize) ?[*]u8 {
+    // Without somewhere to put the length the reply could never be freed.
+    const len = out_len orelse return null;
+    const reply = api.handle(gpa, if (req) |p| p[0..req_len] else "") catch {
+        len.* = 0;
         return null;
     };
-    out_len.* = reply.len;
+    len.* = reply.len;
     return reply.ptr;
 }
 
@@ -42,4 +44,8 @@ test "abi round trip on a bad request" {
     const out = vouy_glide_call(req.ptr, req.len, &len) orelse return error.TestUnexpectedResult;
     defer vouy_glide_free(out, len);
     try std.testing.expect(std.mem.indexOf(u8, out[0..len], "\"ok\":false") != null);
+    const empty = vouy_glide_call(null, 0, &len) orelse return error.TestUnexpectedResult;
+    defer vouy_glide_free(empty, len);
+    try std.testing.expect(std.mem.indexOf(u8, empty[0..len], "\"code\":\"bad_request\"") != null);
+    try std.testing.expect(vouy_glide_call(req.ptr, req.len, null) == null);
 }

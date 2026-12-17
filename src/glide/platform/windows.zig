@@ -1,11 +1,877 @@
-//! Filled in by the windows backend implementation. Until then it behaves like none.zig.
+//! Windows backend: UI Automation (COM) for the tree and element actions,
+//! SendInput for synthetic input, ShellExecuteEx to open apps and URLs.
+//!
+//! `capture` reads the whole front window in one cross-process round trip:
+//! a single cache request (TreeScope_Subtree, control view, every property
+//! the Desktop DOM needs) passed to ElementFromHandleBuildCache. The walk that
+//! follows only reads that cache. Popups the app has open above the window
+//! (menus, dropdowns, flyouts) are separate top-level windows that UIA puts
+//! under the desktop, so each gets its own round trip and comes first. Each
+//! kept node holds a reference to its IUIAutomationElement as its handle;
+//! `perform` asks it for a pattern (InvokePattern, ValuePattern, ...) at
+//! action time.
+//!
+//! COM is initialized for the multithreaded apartment on whichever thread
+//! calls in; a thread that is already single-threaded keeps its apartment.
+//! The engine serializes calls, so the shared automation object needs no lock.
+//! While capturing or posting input the thread is made per-monitor DPI aware,
+//! so UIA rectangles, monitor sizes and SendInput all use physical pixels.
+//!
+//! Scrolling follows the wheel: `dy > 0` scrolls up, `dy < 0` down, `dx > 0`
+//! right, in wheel notches.
 
-const none = @import("none.zig");
-pub const name = none.name;
-pub const probe = none.probe;
-pub const capture = none.capture;
-pub const perform = none.perform;
-pub const input = none.input;
-pub const releaseHandle = none.releaseHandle;
-pub const openApp = none.openApp;
-pub const openUrl = none.openUrl;
+const std = @import("std");
+const builtin = @import("builtin");
+const backend = @import("../backend.zig");
+const dom = @import("../dom.zig");
+const w = @import("windows_sys.zig");
+const tables = @import("windows_tables.zig");
+
+const Error = backend.Error;
+
+pub const name = "uia+sendinput";
+
+var automation: ?*w.Automation = null;
+/// The whole subtree, for snapshots.
+var deep_request: ?*w.CacheRequest = null;
+/// An element and its children. Captures of at most `shallow_max_nodes`
+/// (the engine's look at the screen and the window's centre) fetch one
+/// level at a time with it instead of paying for a whole web page.
+var shallow_request: ?*w.CacheRequest = null;
+const shallow_max_nodes = 16;
+
+/// Loads the Windows libraries the backend calls (see `windows_sys.zig`).
+fn sys() Error!void {
+    if (!w.load()) return error.Unsupported;
+}
+
+/// Joins this thread to a COM apartment. The first successful call on a
+/// thread stays in effect; repeat calls undo their own reference count.
+fn comInit() bool {
+    const hr = w.api.CoInitializeEx(null, w.COINIT_MULTITHREADED);
+    if (hr == w.S_FALSE) w.api.CoUninitialize();
+    return hr >= 0 or hr == w.RPC_E_CHANGED_MODE;
+}
+
+/// Properties fetched for every element in the one cache round trip.
+const cached_properties = [_]i32{
+    w.P_Name,                                w.P_ControlType,                      w.P_BoundingRectangle,
+    w.P_IsEnabled,                           w.P_HasKeyboardFocus,                 w.P_IsOffscreen,
+    w.P_IsKeyboardFocusable,                 w.P_IsPassword,                       w.P_HelpText,
+    w.P_ValueValue,                          w.P_ValueIsReadOnly,                  w.P_RangeValueValue,
+    w.P_IsInvokePatternAvailable,            w.P_IsValuePatternAvailable,          w.P_IsTogglePatternAvailable,
+    w.P_IsSelectionItemPatternAvailable,     w.P_IsExpandCollapsePatternAvailable, w.P_IsScrollItemPatternAvailable,
+    w.P_IsLegacyIAccessiblePatternAvailable, w.P_ToggleState,                      w.P_ExpandCollapseState,
+    w.P_SelectionItemIsSelected,             w.P_IsDialog,
+};
+
+const Uia = struct { a: *w.Automation, deep: *w.CacheRequest, shallow: *w.CacheRequest };
+
+/// Returns the shared IUIAutomation object and the tree cache requests,
+/// creating them on first use.
+fn uia() Error!Uia {
+    try sys();
+    if (!comInit()) return error.Unsupported;
+    if (automation) |a| return .{ .a = a, .deep = deep_request.?, .shallow = shallow_request.? };
+
+    var obj: ?*anyopaque = null;
+    if (w.api.CoCreateInstance(&w.CLSID_CUIAutomation8, null, w.CLSCTX_INPROC_SERVER, &w.IID_IUIAutomation, &obj) < 0 and
+        w.api.CoCreateInstance(&w.CLSID_CUIAutomation, null, w.CLSCTX_INPROC_SERVER, &w.IID_IUIAutomation, &obj) < 0)
+        return error.Unsupported;
+    const a: *w.Automation = @ptrCast(@alignCast(obj orelse return error.Unsupported));
+    errdefer w.release(a);
+    // Ghost mode: pattern calls must not pull the target window to the front.
+    // A cross-process call gives up after 5 s instead of UIA's default 20 s.
+    var a2: ?*anyopaque = null;
+    if (a.vt.unk.QueryInterface(a, &w.IID_IUIAutomation2, &a2) >= 0) if (a2) |p| {
+        defer releaseUnknown(p);
+        _ = w.slot(w.FnI32, p, w.automation2_put_auto_set_focus)(p, 0);
+        _ = w.slot(w.FnI32, p, w.automation2_put_transaction_timeout)(p, 5000);
+    };
+
+    var cond: ?*w.Condition = null;
+    if (a.vt.get_ControlViewCondition(a, &cond) < 0) return error.Unsupported;
+    const c = cond orelse return error.Unsupported;
+    defer w.release(c);
+    const deep = try cacheRequest(a, c, w.TreeScope_Subtree);
+    errdefer w.release(deep);
+    const shallow = try cacheRequest(a, c, w.TreeScope_ElementAndChildren);
+
+    automation = a;
+    deep_request = deep;
+    shallow_request = shallow;
+    return .{ .a = a, .deep = deep, .shallow = shallow };
+}
+
+fn cacheRequest(a: *w.Automation, filter: *w.Condition, scope: i32) Error!*w.CacheRequest {
+    var req_opt: ?*w.CacheRequest = null;
+    if (a.vt.CreateCacheRequest(a, &req_opt) < 0) return error.Unsupported;
+    const req = req_opt orelse return error.Unsupported;
+    errdefer w.release(req);
+    // A property this Windows version does not know (IsDialog before 1809)
+    // fails to add; the walk then reads it as absent.
+    for (cached_properties) |p| _ = req.vt.AddProperty(req, p);
+    if (req.vt.put_TreeFilter(req, filter) < 0 or
+        req.vt.put_TreeScope(req, scope) < 0 or
+        req.vt.put_AutomationElementMode(req, w.AutomationElementMode_Full) < 0)
+        return error.Unsupported;
+    return req;
+}
+
+fn hresultError(hr: w.HRESULT) Error {
+    return switch (hr) {
+        w.UIA_E_ELEMENTNOTAVAILABLE => error.NotFound,
+        w.E_ACCESSDENIED => error.PermissionDenied,
+        else => error.ActionFailed,
+    };
+}
+
+/// Makes this thread per-monitor DPI aware and returns the context to
+/// restore, or 0 when Windows is too old to say (before 10 1607).
+fn dpiAware() isize {
+    const set = w.api.SetThreadDpiAwarenessContext orelse return 0;
+    const old = set(w.dpi_per_monitor_v2);
+    return if (old != 0) old else set(w.dpi_per_monitor);
+}
+
+fn dpiRestore(old: isize) void {
+    if (old != 0) _ = w.api.SetThreadDpiAwarenessContext.?(old);
+}
+
+pub fn probe() backend.Probe {
+    if (!w.load()) return .{ .reason = "user32, ole32 or oleaut32 could not be loaded" };
+    _ = uia() catch return .{ .input = true, .reason = "UI Automation is not available (CoCreateInstance failed)" };
+    return .{ .tree = true, .actions = true, .input = true };
+}
+
+// Capture.
+
+pub fn capture(b: *dom.Builder, opts: backend.CaptureOptions) Error!void {
+    const u = try uia();
+    const dpi = dpiAware();
+    defer dpiRestore(dpi);
+    const hwnd = (if (opts.app.len > 0) findWindow(opts.app) else w.api.GetForegroundWindow()) orelse return error.NotFound;
+    const req = if (opts.max_nodes <= shallow_max_nodes) u.shallow else u.deep;
+    const root = try elementOf(u.a, hwnd, req);
+    defer w.release(root);
+
+    const snap = b.snap;
+    const arena = snap.allocator();
+    var pid: u32 = 0;
+    _ = w.api.GetWindowThreadProcessId(hwnd, &pid);
+    var title_buf: [512]u8 = undefined;
+    const title = cachedString(root, .name, &title_buf);
+    snap.pid = pid;
+    snap.window = try arena.dupe(u8, title);
+    var exe_buf: [512]u8 = undefined;
+    const exe = processName(pid, &exe_buf);
+    // Store apps run inside ApplicationFrameHost; their title names the app.
+    snap.app = try arena.dupe(u8, if (exe.len == 0 or std.ascii.eqlIgnoreCase(exe, "ApplicationFrameHost")) title else exe);
+    snap.screen = monitorOf(hwnd);
+
+    var walker: Walker = .{ .b = b, .opts = opts };
+    if (req == u.shallow) {
+        walker.lazy = req;
+        walker.fetches = @intCast(2 * opts.max_nodes);
+    }
+    var tops: [4]w.HWND = undefined;
+    const n = if (req == u.deep) popups(hwnd, pid, &tops) else 0;
+    walk: {
+        // Open menus first: they are what the user is busy with, and a big
+        // window must not use up the node budget before them.
+        for (tops[0..n]) |top| {
+            const el = elementOf(u.a, top, req) catch continue;
+            defer w.release(el);
+            walker.visit(el, null, 0, 0, 0) catch |err| switch (err) {
+                error.Full => break :walk,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+        walker.visit(root, null, 0, 0, 0) catch |err| switch (err) {
+            error.Full => {},
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+}
+
+/// The window's element with `req` cached. A provider rebuilding its tree
+/// (a window that has just opened) can fail once or twice with E_FAIL, so
+/// that is retried; a timeout means the app is hung and is final.
+fn elementOf(a: *w.Automation, hwnd: w.HWND, req: *w.CacheRequest) Error!*w.Element {
+    var tries: u8 = 1;
+    while (true) : (tries += 1) {
+        var el: ?*w.Element = null;
+        const hr = a.vt.ElementFromHandleBuildCache(a, hwnd, req, &el);
+        if (hr >= 0) return el orelse error.NotFound;
+        const err = hresultError(hr);
+        if (tries == 3 or err != error.ActionFailed or hr == w.UIA_E_TIMEOUT) return err;
+        w.Sleep(30);
+    }
+}
+
+/// The monitor the window is on, in virtual-desktop coordinates.
+fn monitorOf(hwnd: w.HWND) dom.Rect {
+    var mi: w.MONITORINFO = .{};
+    if (w.api.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST)) |m| if (w.api.GetMonitorInfoW(m, &mi) != 0) {
+        const r = mi.rcMonitor;
+        return tables.rectFromLtrb(r.left, r.top, r.right, r.bottom);
+    };
+    return .{ .w = w.api.GetSystemMetrics(w.SM_CXSCREEN), .h = w.api.GetSystemMetrics(w.SM_CYSCREEN) };
+}
+
+/// Fills `out` with the visible popups of process `pid` above `main` in
+/// z-order: menus (class #32768) and windows `main` owns (dropdowns,
+/// flyouts, XAML popups). Returns how many.
+fn popups(main: w.HWND, pid: u32, out: []w.HWND) usize {
+    const Search = struct {
+        main: w.HWND,
+        pid: u32,
+        out: []w.HWND,
+        n: usize = 0,
+
+        fn each(hwnd: w.HWND, lparam: isize) callconv(.winapi) w.BOOL {
+            const s: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            // Windows below `main` cannot cover it.
+            if (hwnd == s.main) return 0;
+            if (w.api.IsWindowVisible(hwnd) == 0 or cloaked(hwnd)) return 1;
+            var p: u32 = 0;
+            _ = w.api.GetWindowThreadProcessId(hwnd, &p);
+            if (p != s.pid) return 1;
+            if (w.api.GetWindow(hwnd, w.GW_OWNER) != s.main) {
+                var cls: [8]u16 = undefined;
+                const len = w.api.GetClassNameW(hwnd, &cls, cls.len);
+                const menu = std.unicode.utf8ToUtf16LeStringLiteral("#32768");
+                if (len != menu.len or !std.mem.eql(u16, cls[0..menu.len], menu)) return 1;
+            }
+            s.out[s.n] = hwnd;
+            s.n += 1;
+            return @intFromBool(s.n < s.out.len);
+        }
+    };
+    var s: Search = .{ .main = main, .pid = pid, .out = out };
+    _ = w.api.EnumWindows(Search.each, @bitCast(@intFromPtr(&s)));
+    return s.n;
+}
+
+/// True for a window DWM hides although it is "visible": a suspended Store
+/// app, or one on another virtual desktop.
+fn cloaked(hwnd: w.HWND) bool {
+    const get = w.api.DwmGetWindowAttribute orelse return false;
+    var v: u32 = 0;
+    return get(hwnd, w.DWMWA_CLOAKED, &v, @sizeOf(u32)) >= 0 and v != 0;
+}
+
+const Walker = struct {
+    b: *dom.Builder,
+    opts: backend.CaptureOptions,
+    /// Set when only the root and its children were cached: deeper levels
+    /// are fetched per element, at most `fetches` more round trips.
+    lazy: ?*w.CacheRequest = null,
+    fetches: u32 = 0,
+    name_buf: [512]u8 = undefined,
+    value_buf: [512]u8 = undefined,
+    desc_buf: [512]u8 = undefined,
+
+    /// Recursion bound, however deep layout containers nest.
+    const max_raw_depth = 160;
+
+    /// Adds `el` (unless it is hidden) and then its cached children, depth
+    /// first. A hidden element's children attach to the nearest kept ancestor.
+    /// `depth` counts only kept nodes that are not empty layout containers,
+    /// since those are pruned later; web pages nest dozens of them.
+    fn visit(wk: *Walker, el: *w.Element, parent: ?u32, kept_depth: u8, depth: u8, raw: u8) dom.Builder.AddError!void {
+        if (wk.b.full()) return error.Full;
+        // The cheap properties first: a long scrolled list has thousands of
+        // offscreen items, and they need nothing else.
+        var ct: i32 = 0;
+        _ = el.vt.get_CachedControlType(el, &ct);
+        const info = tables.controlTypeRole(ct);
+        var rc: w.RECT = .{};
+        _ = el.vt.get_CachedBoundingRectangle(el, &rc);
+        const bounds = tables.rectFromLtrb(rc.left, rc.top, rc.right, rc.bottom);
+        const offscreen = getBool(el, el.vt.get_CachedIsOffscreen);
+        var me = parent;
+        var child_kept_depth = kept_depth;
+        var child_depth = depth;
+        if (raw == 0 or !(wk.opts.visible_only and (offscreen or bounds.isEmpty()))) {
+            var node = wk.read(el, info, bounds, offscreen);
+            const layout = (node.role == .group or node.role == .other) and
+                node.name.len == 0 and node.value.len == 0 and !node.actions.any();
+            if (!layout) child_depth = depth +| 1;
+            node.parent = parent;
+            node.depth = kept_depth;
+            node.handle = @intFromPtr(el);
+            me = try wk.b.add(node);
+            _ = el.vt.unk.AddRef(el);
+            child_kept_depth = kept_depth +| 1;
+        }
+        if (child_depth > wk.opts.max_depth or raw >= max_raw_depth) return;
+        // A scroll bar's arrows, pages and thumb cost tokens and add nothing
+        // that scroll input does not do better.
+        if (info.role == .scrollbar) return;
+
+        var src = el;
+        var fetched: ?*w.Element = null;
+        defer if (fetched) |f| w.release(f);
+        if (raw > 0) if (wk.lazy) |req| {
+            if (wk.fetches == 0) return;
+            wk.fetches -= 1;
+            if (el.vt.BuildUpdatedCache(el, req, &fetched) < 0) return;
+            src = fetched orelse return;
+        };
+        var arr_opt: ?*w.ElementArray = null;
+        if (src.vt.GetCachedChildren(src, &arr_opt) < 0) return;
+        const arr = arr_opt orelse return;
+        defer w.release(arr);
+        var len: i32 = 0;
+        if (arr.vt.get_Length(arr, &len) < 0) return;
+        var i: i32 = 0;
+        while (i < len) : (i += 1) {
+            var child: ?*w.Element = null;
+            if (arr.vt.GetElement(arr, i, &child) < 0) continue;
+            const c = child orelse continue;
+            defer w.release(c);
+            try wk.visit(c, me, child_kept_depth, child_depth, raw + 1);
+        }
+    }
+
+    /// Builds a node from the element's cached properties. Strings point into
+    /// the walker's buffers until `Builder.add` copies them.
+    fn read(wk: *Walker, el: *w.Element, info: tables.RoleInfo, bounds: dom.Rect, offscreen: bool) dom.Node {
+        var role = info.role;
+        if (role == .window and cachedBool(el, w.P_IsDialog)) role = .dialog;
+
+        const password = getBool(el, el.vt.get_CachedIsPassword);
+        const has_value = cachedBool(el, w.P_IsValuePatternAvailable);
+        const writable = has_value and !cachedBool(el, w.P_ValueIsReadOnly);
+        const has_toggle = cachedBool(el, w.P_IsTogglePatternAvailable);
+        const has_expand = cachedBool(el, w.P_IsExpandCollapsePatternAvailable);
+        const has_select = cachedBool(el, w.P_IsSelectionItemPatternAvailable);
+        const expand_state = if (has_expand) cachedI32(el, w.P_ExpandCollapseState) else 3; // 3: LeafNode
+
+        var value: []const u8 = "";
+        if (password or role == .link) {
+            // Never read what a password field holds. A link's value is its
+            // URL, which would double the text of a web page.
+        } else if (has_value) {
+            value = cachedVariantString(el, w.P_ValueValue, &wk.value_buf);
+        } else if (role == .slider or role == .progressbar or role == .scrollbar or role == .spinbutton) {
+            value = cachedNumber(el, w.P_RangeValueValue, &wk.value_buf);
+        }
+
+        const clickable = role == .button or role == .link or role == .menuitem;
+        const editable_role = role == .textbox or role == .combobox or role == .document or role == .slider or role == .spinbutton;
+        return .{
+            .role = role,
+            .raw_role = if (role == .other) info.raw else "",
+            .name = cachedString(el, .name, &wk.name_buf),
+            .description = cachedString(el, .help, &wk.desc_buf),
+            .value = value,
+            .bounds = bounds,
+            .actions = .{
+                .press = cachedBool(el, w.P_IsInvokePatternAvailable) or
+                    (clickable and cachedBool(el, w.P_IsLegacyIAccessiblePatternAvailable)),
+                .set_value = writable,
+                .focus = getBool(el, el.vt.get_CachedIsKeyboardFocusable) and (writable or editable_role),
+                .toggle = has_toggle,
+                .select = has_select,
+                .expand = has_expand and expand_state != 3,
+                // Every item in a scrollable list supports ScrollItem; it only
+                // matters for the ones out of view.
+                .scroll = offscreen and cachedBool(el, w.P_IsScrollItemPatternAvailable),
+            },
+            .states = .{
+                .focused = getBool(el, el.vt.get_CachedHasKeyboardFocus),
+                .disabled = !getBool(el, el.vt.get_CachedIsEnabled),
+                .checked = has_toggle and cachedI32(el, w.P_ToggleState) == 1,
+                .selected = has_select and cachedBool(el, w.P_SelectionItemIsSelected),
+                .expanded = expand_state == 1 or expand_state == 2,
+                .editable = writable,
+                .offscreen = offscreen,
+                .password = password,
+            },
+        };
+    }
+};
+
+fn getBool(el: *w.Element, getter: *const fn (w.This, *w.BOOL) callconv(.winapi) w.HRESULT) bool {
+    var v: w.BOOL = 0;
+    return getter(el, &v) >= 0 and v != 0;
+}
+
+/// Reads a cached BSTR property (name or help text) as UTF-8 into `buf`.
+fn cachedString(el: *w.Element, which: enum { name, help }, buf: []u8) []const u8 {
+    var s: ?w.BSTR = null;
+    const hr = switch (which) {
+        .name => el.vt.get_CachedName(el, &s),
+        .help => el.vt.get_CachedHelpText(el, &s),
+    };
+    if (hr < 0) return "";
+    defer w.api.SysFreeString(s);
+    return bstrToUtf8(s, buf);
+}
+
+fn bstrToUtf8(s: ?w.BSTR, buf: []u8) []const u8 {
+    const p = s orelse return "";
+    // A UTF-16 unit takes at most 3 bytes; the builder caps text well below this.
+    var n = @min(w.api.SysStringLen(s), buf.len / 3);
+    if (n > 0 and p[n - 1] >= 0xD800 and p[n - 1] <= 0xDBFF) n -= 1;
+    return tables.utf16ToUtf8(buf, p[0..n]);
+}
+
+/// Reads a cached property as a VARIANT. The caller clears it.
+fn cachedVariant(el: *w.Element, prop: i32) w.VARIANT {
+    var v: w.VARIANT = .{};
+    if (el.vt.GetCachedPropertyValue(el, prop, &v) < 0) return .{};
+    return v;
+}
+
+/// A VT_BOOL property; false when absent, unsupported or of another type.
+fn cachedBool(el: *w.Element, prop: i32) bool {
+    var v = cachedVariant(el, prop);
+    defer _ = w.api.VariantClear(&v);
+    return v.vt == w.VT_BOOL and v.v.b != 0;
+}
+
+/// A VT_I4 property (an enum such as ToggleState); -1 when absent.
+fn cachedI32(el: *w.Element, prop: i32) i32 {
+    var v = cachedVariant(el, prop);
+    defer _ = w.api.VariantClear(&v);
+    return if (v.vt == w.VT_I4) v.v.i4 else -1;
+}
+
+/// A VT_BSTR property as UTF-8; empty when absent. An unsupported property
+/// comes back as UIA's "not supported" object, which this also skips.
+fn cachedVariantString(el: *w.Element, prop: i32, buf: []u8) []const u8 {
+    var v = cachedVariant(el, prop);
+    defer _ = w.api.VariantClear(&v);
+    return if (v.vt == w.VT_BSTR) bstrToUtf8(v.v.bstr, buf) else "";
+}
+
+/// A VT_R8 property (RangeValue.Value) as a short number.
+fn cachedNumber(el: *w.Element, prop: i32, buf: []u8) []const u8 {
+    var v = cachedVariant(el, prop);
+    defer _ = w.api.VariantClear(&v);
+    return if (v.vt == w.VT_R8) tables.formatNumber(buf, v.v.r8) else "";
+}
+
+/// The exe name of a process without ".exe", or "" when it cannot be read.
+fn processName(pid: u32, buf: []u8) []const u8 {
+    const h = w.OpenProcess(w.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return "";
+    defer _ = w.CloseHandle(h);
+    var path: [520]u16 = undefined;
+    var len: u32 = path.len;
+    if (w.QueryFullProcessImageNameW(h, 0, &path, &len) == 0) return "";
+    const full = path[0..@min(len, path.len)];
+    const base = if (std.mem.lastIndexOfScalar(u16, full, '\\')) |i| full[i + 1 ..] else full;
+    return tables.fileStem(tables.utf16ToUtf8(buf, base));
+}
+
+/// The frontmost top-level window whose process name or title matches
+/// `app`: best a process name that equals, starts with or has a word
+/// starting with `app`, then a title word, then `app` anywhere in either.
+fn findWindow(app: []const u8) ?w.HWND {
+    const Search = struct {
+        needle: []const u8,
+        best: ?w.HWND = null,
+        score: u8 = 0,
+
+        fn each(hwnd: w.HWND, lparam: isize) callconv(.winapi) w.BOOL {
+            const s: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (w.api.IsWindowVisible(hwnd) == 0 or w.api.GetWindow(hwnd, w.GW_OWNER) != null or cloaked(hwnd)) return 1;
+            if (@as(u32, @bitCast(w.api.GetWindowLongW(hwnd, w.GWL_EXSTYLE))) & w.WS_EX_TOOLWINDOW != 0) return 1;
+            var wide: [256]u16 = undefined;
+            const n = w.api.GetWindowTextW(hwnd, &wide, wide.len);
+            if (n <= 0) return 1;
+            var title_buf: [768]u8 = undefined;
+            var exe_buf: [512]u8 = undefined;
+            var pid: u32 = 0;
+            _ = w.api.GetWindowThreadProcessId(hwnd, &pid);
+            const exe = processName(pid, &exe_buf);
+            const title = tables.utf16ToUtf8(&title_buf, wide[0..@intCast(n)]);
+            const by_exe = tables.matchScore(exe, s.needle);
+            const score: u8 = if (by_exe > 0)
+                by_exe + 2
+            else if (tables.matchScore(title, s.needle) > 0)
+                2
+            else
+                @intFromBool(std.ascii.findIgnoreCase(exe, s.needle) != null or std.ascii.findIgnoreCase(title, s.needle) != null);
+            if (score > s.score) {
+                s.score = score;
+                s.best = hwnd;
+            }
+            return @intFromBool(score < 5); // stop at an exact process name
+        }
+    };
+    var s: Search = .{ .needle = app };
+    _ = w.api.EnumWindows(Search.each, @bitCast(@intFromPtr(&s)));
+    return s.best;
+}
+
+pub fn releaseHandle(handle: usize) void {
+    if (handle == 0) return;
+    const el: *w.Element = @ptrFromInt(handle);
+    w.release(el);
+}
+
+// Element actions.
+
+pub fn perform(handle: usize, action: backend.Action, value: []const u8) Error!void {
+    if (handle == 0) return error.NotFound;
+    try sys();
+    _ = comInit();
+    const el: *w.Element = @ptrFromInt(handle);
+    // Patterns to try, in order. Press keeps the legacy default action last:
+    // on a list item it is often "Double Click", which opens the item.
+    const chain: []const w.Method = switch (action) {
+        .press => &.{ w.invoke, w.toggle, w.select, w.legacy_default_action },
+        .toggle => &.{ w.toggle, w.invoke },
+        .select => &.{w.select},
+        .expand => &.{w.expand},
+        .collapse => &.{w.collapse},
+        .scroll_into_view => &.{w.scroll_into_view},
+        .set_value => return setValue(el, value),
+        .show_menu => return showMenu(el),
+        .focus => {
+            const hr = el.vt.SetFocus(el);
+            if (hr < 0) return hresultError(hr);
+            return;
+        },
+    };
+    for (chain) |m| if (try call(el, m)) return;
+    // SELFLAG_TAKEFOCUS | SELFLAG_TAKESELECTION, for MSAA-only lists.
+    if (action == .select and try callI32(el, w.legacy_select, 3)) return;
+    return error.ActionFailed;
+}
+
+/// Gets pattern `m` from the element, or null when it does not support it.
+fn pattern(el: *w.Element, m: w.Method) Error!?*anyopaque {
+    var p: ?*anyopaque = null;
+    const hr = el.vt.GetCurrentPatternAs(el, m.pattern, m.iid, &p);
+    if (hr == w.UIA_E_ELEMENTNOTAVAILABLE) return error.NotFound;
+    if (hr == w.UIA_E_TIMEOUT) return error.ActionFailed; // the app is not responding
+    if (hr < 0) return null;
+    return p;
+}
+
+/// Whether a pattern method did its job. A timeout counts: the app got the
+/// call and is busy, usually in a modal dialog the action opened, and trying
+/// another way would act twice.
+fn done(hr: w.HRESULT) Error!bool {
+    if (hr == w.UIA_E_ELEMENTNOTAVAILABLE) return error.NotFound;
+    return hr >= 0 or hr == w.UIA_E_TIMEOUT;
+}
+
+fn releaseUnknown(p: *anyopaque) void {
+    _ = w.slot(*const fn (w.This) callconv(.winapi) u32, p, 2)(p);
+}
+
+/// Runs a pattern method that takes no arguments. False when the element
+/// lacks the pattern or the method fails, so the caller can try the next.
+fn call(el: *w.Element, m: w.Method) Error!bool {
+    const p = try pattern(el, m) orelse return false;
+    defer releaseUnknown(p);
+    return done(w.slot(w.Fn0, p, m.slot)(p));
+}
+
+fn callI32(el: *w.Element, m: w.Method, arg: i32) Error!bool {
+    const p = try pattern(el, m) orelse return false;
+    defer releaseUnknown(p);
+    return done(w.slot(w.FnI32, p, m.slot)(p, arg));
+}
+
+/// ValuePattern.SetValue, or LegacyIAccessible.SetValue for older controls.
+fn setValue(el: *w.Element, value: []const u8) Error!void {
+    var len: u32 = 0;
+    var it: tables.Utf16Iter = .{ .s = value };
+    while (it.next()) |_| len += 1;
+    const bstr = w.api.SysAllocStringLen(null, len) orelse return error.OutOfMemory;
+    defer w.api.SysFreeString(bstr);
+    it = .{ .s = value };
+    var i: usize = 0;
+    while (it.next()) |u| : (i += 1) bstr[i] = u;
+    bstr[len] = 0; // the allocation always has room for the terminator
+
+    for ([_]w.Method{ w.set_value, w.legacy_set_value }) |m| {
+        const p = try pattern(el, m) orelse continue;
+        defer releaseUnknown(p);
+        if (try done(w.slot(w.FnBstr, p, m.slot)(p, bstr))) return;
+    }
+    return error.ActionFailed;
+}
+
+/// IUIAutomationElement3::ShowContextMenu (Windows 8.1+), else focus the
+/// element and press Shift+F10.
+fn showMenu(el: *w.Element) Error!void {
+    var e3: ?*anyopaque = null;
+    if (el.vt.unk.QueryInterface(el, &w.IID_IUIAutomationElement3, &e3) >= 0) {
+        if (e3) |p| {
+            defer releaseUnknown(p);
+            if (w.slot(w.Fn0, p, w.element3_show_context_menu)(p) >= 0) return;
+        }
+    }
+    const hr = el.vt.SetFocus(el);
+    if (hr < 0) return hresultError(hr);
+    try input(.{ .key = .{ .key = "f10", .mods = .{ .shift = true } } });
+}
+
+// Synthetic input.
+
+/// A fixed batch of INPUT records, sent with as few SendInput calls as fit.
+const Batch = struct {
+    items: [64]w.INPUT = undefined,
+    len: usize = 0,
+
+    fn push(bt: *Batch, in: w.INPUT) Error!void {
+        if (bt.len == bt.items.len) try bt.flush();
+        bt.items[bt.len] = in;
+        bt.len += 1;
+    }
+
+    fn flush(bt: *Batch) Error!void {
+        if (bt.len == 0) return;
+        const n = bt.len;
+        bt.len = 0;
+        // Another desktop (UAC, the lock screen) in front refuses input.
+        if (w.api.SendInput(@intCast(n), &bt.items, @sizeOf(w.INPUT)) != n) return error.PermissionDenied;
+    }
+
+    fn mouse(bt: *Batch, flags: u32, dx: i32, dy: i32, data: i32) Error!void {
+        try bt.push(.{ .type = w.INPUT_MOUSE, .u = .{ .mi = .{ .dx = dx, .dy = dy, .mouseData = @bitCast(data), .dwFlags = flags } } });
+    }
+
+    /// An absolute move over the whole virtual desktop.
+    fn moveTo(bt: *Batch, x: i32, y: i32) Error!void {
+        const vx = w.api.GetSystemMetrics(w.SM_XVIRTUALSCREEN);
+        const vy = w.api.GetSystemMetrics(w.SM_YVIRTUALSCREEN);
+        const nx = tables.absCoord(x, vx, w.api.GetSystemMetrics(w.SM_CXVIRTUALSCREEN));
+        const ny = tables.absCoord(y, vy, w.api.GetSystemMetrics(w.SM_CYVIRTUALSCREEN));
+        try bt.mouse(w.MOUSEEVENTF_MOVE | w.MOUSEEVENTF_ABSOLUTE | w.MOUSEEVENTF_VIRTUALDESK, nx, ny, 0);
+    }
+
+    fn key(bt: *Batch, vk: tables.Vk, up: bool) Error!void {
+        var flags: u32 = if (up) w.KEYEVENTF_KEYUP else 0;
+        if (vk.ext) flags |= w.KEYEVENTF_EXTENDEDKEY;
+        const scan: u16 = @truncate(w.api.MapVirtualKeyW(vk.code, 0) & 0xFF); // MAPVK_VK_TO_VSC
+        try bt.push(.{ .type = w.INPUT_KEYBOARD, .u = .{ .ki = .{ .wVk = vk.code, .wScan = scan, .dwFlags = flags } } });
+    }
+
+    fn unit(bt: *Batch, u: u16) Error!void {
+        for ([_]u32{ 0, w.KEYEVENTF_KEYUP }) |up| {
+            try bt.push(.{ .type = w.INPUT_KEYBOARD, .u = .{ .ki = .{ .wScan = u, .dwFlags = w.KEYEVENTF_UNICODE | up } } });
+        }
+    }
+
+    /// Presses `vk` with modifiers held, in one batch.
+    fn combo(bt: *Batch, vk: tables.Vk, mods: backend.Modifiers) Error!void {
+        const mod_keys = [_]struct { bool, tables.Vk }{
+            .{ mods.ctrl, .{ .code = tables.vk_control } },
+            .{ mods.alt, .{ .code = tables.vk_menu } },
+            .{ mods.shift, .{ .code = tables.vk_shift } },
+            .{ mods.super, .{ .code = tables.vk_lwin, .ext = true } },
+        };
+        for (mod_keys) |m| if (m[0]) try bt.key(m[1], false);
+        try bt.key(vk, false);
+        try bt.key(vk, true);
+        var i = mod_keys.len;
+        while (i > 0) {
+            i -= 1;
+            if (mod_keys[i][0]) try bt.key(mod_keys[i][1], true);
+        }
+    }
+};
+
+fn buttonFlags(button: backend.Button) [2]u32 {
+    return switch (button) {
+        .left => .{ w.MOUSEEVENTF_LEFTDOWN, w.MOUSEEVENTF_LEFTUP },
+        .right => .{ w.MOUSEEVENTF_RIGHTDOWN, w.MOUSEEVENTF_RIGHTUP },
+        .middle => .{ w.MOUSEEVENTF_MIDDLEDOWN, w.MOUSEEVENTF_MIDDLEUP },
+    };
+}
+
+pub fn input(ev: backend.InputEvent) Error!void {
+    try sys();
+    const dpi = dpiAware();
+    defer dpiRestore(dpi);
+    var bt: Batch = .{};
+    switch (ev) {
+        .move => |m| try bt.moveTo(m.x, m.y),
+        .click => |c| {
+            const f = buttonFlags(c.button);
+            try bt.moveTo(c.x, c.y);
+            for (0..std.math.clamp(c.count, 1, 3)) |_| {
+                try bt.mouse(f[0], 0, 0, 0);
+                try bt.mouse(f[1], 0, 0, 0);
+            }
+        },
+        .drag => |d| {
+            // Drag-and-drop loops poll the button state, so give the target
+            // time to see the press and the motion before the release.
+            try bt.moveTo(d.x, d.y);
+            try bt.mouse(w.MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+            try bt.flush();
+            errdefer {
+                bt.len = 0;
+                bt.mouse(w.MOUSEEVENTF_LEFTUP, 0, 0, 0) catch {};
+                bt.flush() catch {};
+            }
+            w.Sleep(40);
+            const steps = 12;
+            for (1..steps + 1) |i| {
+                try bt.moveTo(tables.lerp(d.x, d.to_x, @intCast(i), steps), tables.lerp(d.y, d.to_y, @intCast(i), steps));
+                try bt.flush();
+                w.Sleep(8);
+            }
+            w.Sleep(40);
+            try bt.mouse(w.MOUSEEVENTF_LEFTUP, 0, 0, 0);
+        },
+        .scroll => |s| {
+            try bt.moveTo(s.x, s.y);
+            const lim = 1000; // notches; keeps the delta inside an i32
+            if (s.dy != 0) try bt.mouse(w.MOUSEEVENTF_WHEEL, 0, 0, std.math.clamp(s.dy, -lim, lim) * w.WHEEL_DELTA);
+            if (s.dx != 0) try bt.mouse(w.MOUSEEVENTF_HWHEEL, 0, 0, std.math.clamp(s.dx, -lim, lim) * w.WHEEL_DELTA);
+        },
+        .key => |k| try keyCombo(&bt, k.key, k.mods),
+        .text => |t| {
+            var it: tables.Utf16Iter = .{ .s = t };
+            while (it.next()) |u| switch (u) {
+                '\r' => {},
+                '\n' => try bt.combo(.{ .code = tables.vk_return }, .{}),
+                '\t' => try bt.combo(.{ .code = tables.vk_tab }, .{}),
+                else => try bt.unit(u),
+            };
+        },
+    }
+    try bt.flush();
+}
+
+/// A named key or a single character. Characters use the current layout's
+/// key (VkKeyScanW), adding the Shift, Ctrl or Alt it needs. A character the
+/// layout cannot type is sent as a Unicode character, but only on its own:
+/// with modifiers that would insert it instead of running the shortcut.
+fn keyCombo(bt: *Batch, key: []const u8, mods: backend.Modifiers) Error!void {
+    if (tables.namedKey(key)) |vk| return bt.combo(vk, mods);
+    var it: tables.Utf16Iter = .{ .s = key };
+    const first = it.next() orelse return error.ActionFailed;
+    const second = it.next();
+    if (second != null and !(first >= 0xD800 and first <= 0xDBFF and it.next() == null)) return error.ActionFailed;
+    // "ctrl+A" means Ctrl+A, not Ctrl+Shift+A.
+    const ch: u16 = if (first < 0x80) std.ascii.toLower(@intCast(first)) else first;
+    const scan = if (second == null) w.api.VkKeyScanW(ch) else -1;
+    if (scan == -1) {
+        if (@as(u8, @bitCast(mods)) != 0) return error.ActionFailed;
+        try bt.unit(first);
+        if (second) |s| try bt.unit(s);
+        return;
+    }
+    const bits: u8 = @intCast((scan >> 8) & 0xFF);
+    var m = mods;
+    m.shift = m.shift or bits & 1 != 0;
+    m.ctrl = m.ctrl or bits & 2 != 0;
+    m.alt = m.alt or bits & 4 != 0;
+    try bt.combo(.{ .code = @intCast(scan & 0xFF) }, m);
+}
+
+// Opening apps and URLs.
+
+/// ShellExecuteEx with "open", without error dialogs. The shell runs any
+/// registered protocol handler and fetches network paths, so `target` must
+/// pass `tables.shellTargetAllowed`.
+fn shellOpen(target: []const u8) Error!bool {
+    if (!tables.shellTargetAllowed(target)) return error.ActionFailed;
+    var buf: [4096]u16 = undefined;
+    const file = tables.toUtf16z(&buf, target) orelse return error.ActionFailed;
+    return shellOpenW(file);
+}
+
+fn shellOpenW(file: [*:0]const u16) Error!bool {
+    try sys();
+    const exec = w.shellExecute() orelse return error.Unsupported;
+    _ = comInit(); // the shell may hand off to COM-based handlers
+    var info: w.SHELLEXECUTEINFOW = .{
+        .fMask = w.SEE_MASK_NOASYNC | w.SEE_MASK_FLAG_NO_UI,
+        .lpVerb = std.unicode.utf8ToUtf16LeStringLiteral("open"),
+        .lpFile = file,
+        .nShow = w.SW_SHOWNORMAL,
+    };
+    return exec(&info) != 0;
+}
+
+/// Opens an app by path, by a name the shell knows (App Paths, PATH), or
+/// by a Start menu shortcut whose name matches.
+pub fn openApp(name_or_path: []const u8) Error!void {
+    const target = std.mem.trim(u8, name_or_path, " \t\r\n");
+    if (target.len == 0) return error.NotFound;
+    if (try shellOpen(tables.appAlias(target))) return;
+    if (std.mem.indexOfAny(u8, target, "\\/") != null) return error.NotFound;
+    var best: Shortcut = .{ .needle = target };
+    for ([_][:0]const u16{
+        std.unicode.utf8ToUtf16LeStringLiteral("%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs"),
+        std.unicode.utf8ToUtf16LeStringLiteral("%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs"),
+    }) |dir| {
+        var path: [520]u16 = undefined;
+        const n = w.ExpandEnvironmentStringsW(dir, &path, path.len);
+        if (n == 0 or n > path.len) continue;
+        best.search(&path, n - 1, 0);
+    }
+    if (best.score == 0 or !try shellOpenW(@ptrCast(&best.path))) return error.NotFound;
+}
+
+/// The best-matching `.lnk` under a Start menu folder.
+const Shortcut = struct {
+    needle: []const u8,
+    path: [520]u16 = undefined,
+    score: u8 = 0,
+
+    /// Searches the folder whose NUL-free path is `dir[0..len]`, three levels deep.
+    fn search(sc: *Shortcut, dir: *[520]u16, len: usize, level: u8) void {
+        const glob = [_]u16{ '\\', '*', 0 };
+        if (len + glob.len > dir.len) return;
+        @memcpy(dir[len..][0..glob.len], &glob);
+        var fd: w.WIN32_FIND_DATAW = undefined;
+        const h = w.FindFirstFileW(@ptrCast(dir), &fd);
+        if (h == w.INVALID_HANDLE_VALUE) return;
+        defer _ = w.FindClose(h);
+        while (true) {
+            const fname = std.mem.sliceTo(&fd.cFileName, 0);
+            const full = len + 1 + fname.len;
+            if (fname.len > 0 and fname[0] != '.' and full < dir.len) {
+                @memcpy(dir[len + 1 ..][0..fname.len], fname);
+                dir[full] = 0;
+                if (fd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY != 0) {
+                    if (level < 3) sc.search(dir, full, level + 1);
+                } else {
+                    sc.consider(dir[0 .. full + 1], fname);
+                }
+            }
+            if (w.FindNextFileW(h, &fd) == 0) break;
+        }
+    }
+
+    fn consider(sc: *Shortcut, full_z: []const u16, fname: []const u16) void {
+        var buf: [780]u8 = undefined;
+        const base = tables.utf16ToUtf8(&buf, fname);
+        if (!std.ascii.endsWithIgnoreCase(base, ".lnk") or std.ascii.findIgnoreCase(base, "uninstall") != null) return;
+        const score = tables.matchScore(tables.fileStem(base), sc.needle);
+        if (score <= sc.score) return;
+        sc.score = score;
+        @memcpy(sc.path[0..full_z.len], full_z);
+    }
+};
+
+/// Opens a web or mail URL in the default handler. A bare domain gets
+/// `https://`.
+pub fn openUrl(url: []const u8) Error!void {
+    const u = std.mem.trim(u8, url, " \t\r\n");
+    if (u.len == 0) return error.NotFound;
+    var buf: [4096]u8 = undefined;
+    const target = if (tables.urlScheme(u) != null) u else std.fmt.bufPrint(&buf, "https://{s}", .{u}) catch return error.ActionFailed;
+    if (!try shellOpen(target)) return error.ActionFailed;
+}
+
+test {
+    _ = tables;
+    // Compiling the tests for a Windows target type-checks every entry point.
+    // Elsewhere only the pure tables are tested.
+    if (builtin.os.tag == .windows) std.testing.refAllDecls(@This());
+}
